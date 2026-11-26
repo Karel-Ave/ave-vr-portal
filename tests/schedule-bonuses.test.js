@@ -15,9 +15,9 @@ function setup(){
   if(sql.startsWith('INSERT INTO priplatky_zaznamy')){if(failWrite)throw Error('simulated bonus failure');state.bonuses=state.bonuses||[];const id=(state.bonusSequence||0)+1;state.bonusSequence=id;state.bonuses.push({id,args:clone(args)});return rows([{id}]);}
  }});
  const user=f.users.find(u=>u.id===99);
- let handler;const context={console:{error(){}},requireLogin(){},requirePerm:()=>()=>{},getPool:()=>f.pool,augmentRtDataWithActiveReceptionists:async x=>x,augmentRtDataWithSpecialStaff:async x=>x,syncRtKnownHotelsFromSchedule:async()=>({}),bbService:f.service,scheduleBonusService:bonusService,vacationParseScheduleKey:()=>({month:12,year:2026}),vacationTrySyncScheduleZMovements:async()=>({ok:true}),vacationSyncManualScheduleZRequests:async()=>({ok:true}),broadcastWidgetUpdate(){},app:{post:(route,...fn)=>handler=fn.at(-1)}};
+ let handler;const context={console:{error(){}},requireLogin(){},requirePerm:()=>()=>{},getPool:()=>f.pool,augmentRtDataWithActiveReceptionists:async x=>x,augmentRtDataWithSpecialStaff:async x=>x,syncRtKnownHotelsFromSchedule:async()=>({}),bbService:f.service,scheduleBonusService:bonusService,vacationParseScheduleKey:()=>({month:12,year:2026}),vacationSyncScheduleState:async()=>({sync:{ok:true},manual:{ok:true}}),broadcastWidgetUpdate(){},app:{post:(route,...fn)=>handler=fn.at(-1)}};
  vm.createContext(context);const src=fs.readFileSync(require.resolve('../server.js'),'utf8');vm.runInContext(src.slice(src.indexOf("app.post('/api/rt/schedules/save-edits'"),src.indexOf('// ── Change log',src.indexOf("app.post('/api/rt/schedules/save-edits'"))),context);
- return {f,bonusService,user,deny(){allowed=false},denyInternal(){internalAllowed=false},fail(){failWrite=true},async vr(body){let result;await handler({body,session:{user}},{json:v=>result=v});return result;}};
+ return {f,bonusService,user,failVacation(){context.vacationSyncScheduleState=async()=>{throw Error("injected vacation failure");}},deny(){allowed=false},denyInternal(){internalAllowed=false},fail(){failWrite=true},async vr(body){let result;await handler({body,session:{user}},{json:v=>result=v});return result;}};
 }
 const item=(userId=11,index=0,value='A')=>({id:uuid(),userId,index,value,amount:500,reason:'Směna navíc',note:'Zástup',internalNote:'Interní',date:'2026-12-01',hotel:value,paymentMonth:12,paymentYear:2026});
 test('eligibility excludes every unpaid code and each special row, with exact December/January day/night dates',()=>{
@@ -50,4 +50,14 @@ test('BB save includes its W bonus atomically, retries before revision checks, a
 });
 test('Jan 1 bonus in December keeps December payroll and supports manually changed actual date and amount',async()=>{
  const {f,vr}=setup(),key='RT:12/2026';await f.storeVr(f.vr({}));const bonus={...item(11,62,'A'),date:'2027-01-01',amount:850};assert.equal((await vr({key,data:f.vr({'1_62':'A'}),saveId:uuid(),bonuses:[bonus]})).ok,true);assert.deepEqual(f.state.bonuses[0].args.slice(0,6),[2026,12,'B','2027-01-01','A',850]);
+});
+
+test("a vacation synchronization failure rolls back the saved VR schedule and its bonuses", async()=>{
+ const s=setup(),{f}=s,key="RT:12/2026";
+ await f.storeVr(f.vr({"0_0":"A"}));
+ const before=JSON.stringify(f.state);
+ s.failVacation();
+ const result=await s.vr({key,data:f.vr({"1_0":"A"}),saveId:uuid(),bonuses:[item()]});
+ assert.equal(result.ok,false);
+ assert.equal(JSON.stringify(f.state),before);
 });

@@ -8,6 +8,7 @@ const data=()=>({month:11,year:2026,staff:[{userId:10,login:'A',type:'Denní'},{
 const vacation=()=>({id:1,staff_user_id:10,staff_login:'A',month:11,year:2026,status:'pending',days:['2026-11-01']});
 function database(failUpdate=false){let saved={vacation:vacation(),entries:[{key:'2026-11',month:11,year:2026,data:data(),archived_at:null},{key:'2026-12',month:12,year:2026,data:{...data(),month:12},archived_at:null},{key:'archived',month:11,year:2026,data:data(),archived_at:'2026-01-01'}]},pending;const log=[];let released=false;
  const client={async query(sql,params=[]){log.push(sql);if(sql==='BEGIN'){pending=clone(saved);return {rows:[]}}if(sql==='COMMIT'){saved=pending;pending=null;return {rows:[]}}if(sql==='ROLLBACK'){pending=null;return {rows:[]}}const state=pending||saved;
+ if(sql.startsWith("SELECT pg_advisory_xact_lock"))return {rows:[]};
  if(sql.startsWith('SELECT * FROM vacation_requests WHERE id='))return {rows:[clone(state.vacation)]};
  if(sql.includes('UPDATE vacation_requests')&&sql.includes('SET status=')){state.vacation={...state.vacation,status:params[0],days:JSON.parse(params[4])};return {rows:[clone(state.vacation)]};}
  if(sql.includes("FROM vacation_requests WHERE status = 'approved'"))return {rows:state.vacation.status==='approved'&&state.vacation.month===params[0]&&state.vacation.year===params[1]?[clone(state.vacation)]:[]};

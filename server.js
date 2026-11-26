@@ -4845,6 +4845,7 @@ app.post('/api/vacations/:id/status', requireLogin, async (req, res) => {
     if (!['pending', 'approved', 'rejected', 'needs_info'].includes(status)) return res.status(400).json({ ok: false, msg: 'Neplatny status.' });
     const db = transactionDb = await getPool().connect();
     await db.query('BEGIN');
+    await db.query('SELECT pg_advisory_xact_lock($1)', [73192026]);
     const user = req.session.user;
     const { rows: currentRows } = await db.query('SELECT * FROM vacation_requests WHERE id=$1 FOR UPDATE', [req.params.id]);
     if (!currentRows.length) return res.status(404).json({ ok: false, msg: 'Zadost nenalezena.' });
@@ -5638,7 +5639,7 @@ function vacationCollectScheduleZDays(scheduleKey, month, year, data) {
   return { desired, found };
 }
 
-async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data, user) {
+async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data, user, previous = null) {
   const parsed = vacationParseScheduleKey(scheduleKey);
   const syncMonth = Number(month) || parsed.month;
   const syncYear = Number(year) || parsed.year;
@@ -5659,6 +5660,13 @@ async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data
   const removedDates = toRemove
     .map(vacationParseScheduleSourceKey)
     .filter(info => info && info.scheduleKey === key && info.login && info.date);
+  const currentLogins = new Set((data.staff || []).map(s => String(s.login || s.username || '').trim().toUpperCase()));
+  const previousDays = vacationCollectScheduleZDays(key, syncMonth, syncYear, previous || {}).desired;
+  for (const [sourceKey, info] of previousDays) {
+    if (!desiredKeys.has(sourceKey) && currentLogins.has(info.login) && !toRemove.includes(sourceKey)) {
+      removedDates.push(vacationParseScheduleSourceKey(sourceKey));
+    }
+  }
   const periodMap = await vacationContractPeriodsMap(db, [...new Set([...desired.values()].map(info => info.login))]);
   let removed = 0;
   if (toRemove.length) {
@@ -5670,6 +5678,8 @@ async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data
     );
     removed = del.rowCount || 0;
   }
+  // Release the approved dates before checking capacity for replacement dates.
+  const removedRequests = await vacationSyncRemovedScheduleZRequests(db, syncMonth, syncYear, removedDates, user);
   let inserted = 0;
   let kept = 0;
   const conflicts = [];
@@ -5747,7 +5757,7 @@ async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data
     );
     if (ins.rows.length) inserted++; else kept++;
   }
-  return { ok: true, key, month: syncMonth, year: syncYear, found, inserted, removed, kept, conflicts, removedDates };
+  return { ok: true, key, month: syncMonth, year: syncYear, found, inserted, removed, kept, conflicts, removedDates, removedRequests };
 }
 
 async function vacationSyncRemovedScheduleZRequests(db, month, year, removedDates, user) {
@@ -5819,7 +5829,8 @@ async function vacationSyncManualScheduleZRequests(db, scheduleKey, month, year,
   if (!key || !(syncMonth >= 1 && syncMonth <= 12) || !(syncYear >= 2000 && syncYear <= 2100)) {
     return { ok: false, created: 0, skipped: 0 };
   }
-  const removedSync = await vacationSyncRemovedScheduleZRequests(db, syncMonth, syncYear, scheduleSync?.removedDates || [], user);
+  const removedSync = scheduleSync?.removedRequests
+    || await vacationSyncRemovedScheduleZRequests(db, syncMonth, syncYear, scheduleSync?.removedDates || [], user);
   const { desired } = vacationCollectScheduleZDays(key, syncMonth, syncYear, data || {});
   if (!desired.size) return { ok: true, created: 0, skipped: 0, ...removedSync };
 
@@ -5900,31 +5911,41 @@ async function vacationSyncManualScheduleZRequests(db, scheduleKey, month, year,
   return { ok: true, created, skipped, ...removedSync };
 }
 
-async function vacationTrySyncScheduleZMovements(db, scheduleKey, month, year, data, user) {
-  try {
-    return await vacationSyncScheduleZMovements(db, scheduleKey, month, year, data, user);
-  } catch (err) {
-    console.error('Chyba synchronizace dovolene z rozpisu:', err);
-    return { ok: false, msg: 'Chyba synchronizace dovolene z rozpisu.' };
-  }
+async function vacationSyncScheduleState(db, scheduleKey, month, year, data, user, previous = null) {
+  // Called inside the same transaction that writes the published schedule.
+  await db.query('SELECT pg_advisory_xact_lock($1)', [73192026]);
+  const sync = await vacationSyncScheduleZMovements(db, scheduleKey, month, year, data, user, previous);
+  if (!sync.ok) throw Error(sync.msg);
+  const manual = await vacationSyncManualScheduleZRequests(db, scheduleKey, month, year, data, user, sync);
+  if (!manual.ok) throw Error('Chyba synchronizace schválených dovolených.');
+  return { sync, manual };
 }
 app.post('/api/vacations/import-schedule', requireLogin, async (req, res) => {
+  let client;
   try {
     if (!await canManageVacationsServer(req.session.user)) return res.status(403).json({ ok: false, msg: 'Nemate opravneni.' });
     const month = parseInt(req.body?.month, 10);
     const year = parseInt(req.body?.year, 10);
     const key = String(req.body?.key || (month && year ? vacationScheduleKey(month, year) : '')).trim();
     if (!key) return res.status(400).json({ ok: false, msg: 'Chybi rozpis.' });
-    const db = getPool();
-    const { rows } = await db.query('SELECT key, month, year, data FROM rt_schedules WHERE key = $1', [key]);
+    client = await getPool().connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query('SELECT key, month, year, data FROM rt_schedules WHERE key = $1 FOR UPDATE', [key]);
     if (!rows.length) return res.status(404).json({ ok: false, msg: 'Publikovany rozpis nebyl nalezen.' });
     const entry = rows[0];
     const data = typeof entry.data === 'string' ? JSON.parse(entry.data || '{}') : (entry.data || {});
-    const sync = await vacationSyncScheduleZMovements(db, entry.key, Number(entry.month), Number(entry.year), data, req.session.user);
+    await client.query('SELECT pg_advisory_xact_lock($1)', [73192026]);
+    const sync = await vacationSyncScheduleZMovements(client, entry.key, Number(entry.month), Number(entry.year), data, req.session.user);
+    await client.query('COMMIT');
     res.json({ ok: true, ...sync });
   } catch (err) {
     console.error('Chyba POST /api/vacations/import-schedule:', err);
     res.status(500).json({ ok: false, msg: 'Chyba prenosu dovolene z rozpisu.' });
+  } finally {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+      client.release();
+    }
   }
 });
 // ═════════════════════════════════════════════════════════════════════════════
@@ -6251,16 +6272,19 @@ app.post('/api/rt/schedules/publish', requireLogin, requirePermDefault('raspis',
     data = await augmentRtDataWithSpecialStaff(data, req.session.user.id, db);
     data = await augmentRtDataWithSharedSpecialStaff(data, db);
     const knownHotelSync = await syncRtKnownHotelsFromSchedule(data, db);
-    data = await bbService.writeVrSchedule(data, key, req.session.user, async (client, linked) => client.query(
-      `INSERT INTO rt_schedules (key, month, year, label, data, published_at, published_by)
-       VALUES ($1,$2,$3,$4,$5,NOW(),$6)
-       ON CONFLICT (key) DO UPDATE SET data=$5, published_at=NOW(), published_by=$6`,
-      [key, month, year, label, JSON.stringify(linked), req.session.user.name]
-    ));
-    const vacationSync = await vacationTrySyncScheduleZMovements(db, key, month, year, data, req.session.user);
-    const vacationManualSync = vacationSync?.ok
-      ? await vacationSyncManualScheduleZRequests(db, key, month, year, data, req.session.user, vacationSync)
-      : { ok: false, created: 0, skipped: 0 };
+    let vacationSync;
+    let vacationManualSync;
+    data = await bbService.writeVrSchedule(data, key, req.session.user, async (client, linked, previous) => {
+      await client.query(
+        `INSERT INTO rt_schedules (key, month, year, label, data, published_at, published_by)
+         VALUES ($1,$2,$3,$4,$5,NOW(),$6)
+         ON CONFLICT (key) DO UPDATE SET data=$5, published_at=NOW(), published_by=$6`,
+        [key, month, year, label, JSON.stringify(linked), req.session.user.name]
+      );
+      const result = await vacationSyncScheduleState(client, key, month, year, linked, req.session.user, previous);
+      vacationSync = result.sync;
+      vacationManualSync = result.manual;
+    });
     const parsedDraftId = parseInt(draftId, 10);
     if (parsedDraftId) {
       const draftRows = await db.query(
@@ -6345,16 +6369,17 @@ app.post('/api/rt/schedules/save-edits', requireLogin, requirePerm('raspis', 'ed
     data = await augmentRtDataWithActiveReceptionists(data, db);
     data = await augmentRtDataWithSpecialStaff(data, req.session.user.id, db);
     const knownHotelSync = await syncRtKnownHotelsFromSchedule(data, db);
+    let vacationSync;
+    let vacationManualSync;
     data = await bbService.writeVrSchedule(data, key, req.session.user, async (client, linked, previous) => {
       if (!previous) throw Object.assign(Error('Publikovaný rozpis neexistuje.'),{status:404});
       await client.query('UPDATE rt_schedules SET data = $1 WHERE key = $2', [JSON.stringify(linked), key]);
       await scheduleBonusService.save(client, req.body, req.session.user, 'vr:'+key, previous, linked, 'vr');
+      const parsedVacationKey = vacationParseScheduleKey(key);
+      const result = await vacationSyncScheduleState(client, key, linked.month || parsedVacationKey.month, linked.year || parsedVacationKey.year, linked, req.session.user, previous);
+      vacationSync = result.sync;
+      vacationManualSync = result.manual;
     }, {before: client => scheduleBonusService.begin(client, req.body, req.session.user, 'vr:'+key)});
-    const parsedVacationKey = vacationParseScheduleKey(key);
-    const vacationSync = await vacationTrySyncScheduleZMovements(db, key, data.month || parsedVacationKey.month, data.year || parsedVacationKey.year, data, req.session.user);
-    const vacationManualSync = vacationSync?.ok
-      ? await vacationSyncManualScheduleZRequests(db, key, data.month || parsedVacationKey.month, data.year || parsedVacationKey.year, data, req.session.user, vacationSync)
-      : { ok: false, created: 0, skipped: 0 };
     broadcastWidgetUpdate();
     res.json({ ok: true, data, knownHotelSync, vacationSync, vacationManualSync });
   } catch (err) { console.error(err); res.json({ ok: false, msg: err.status ? err.message : 'Chyba serveru.' }); }
