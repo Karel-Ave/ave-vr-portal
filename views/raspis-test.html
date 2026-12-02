@@ -11739,7 +11739,7 @@ function applyRowFilters() {
   updatePublicLeadToggleButton();
   refreshCoverageSticky();
   updateDnCoverageColors();
-  // When mark mode + hotel filter active: float marked (visible) workers to top of staff tbody
+  // Keep the displayed rows alphabetical after a name change, retaining filter priorities.
   scheduleTableIds().forEach(tblId => {
     const tbl = document.getElementById(tblId);
     if (!tbl) return;
@@ -11752,21 +11752,18 @@ function applyRowFilters() {
     const sortKeys = new Map(allRows.map(tr => {
       const si = +tr.dataset.si;
       const own = (isPublicTbl || isReqTbl) && isCurrentUserStaff(state.staff[si]) ? -1 : 0;
-      return [tr, { si, own, rank: filterHotels.size ? rowFilterRank(si, state.staff[si], tblId) : 0 }];
+      return [tr, {
+        si, own,
+        name: String(state.staff[si]?.name || ''),
+        rank: filterHotels.size ? rowFilterRank(si, state.staff[si], tblId) : 0
+      }];
     }));
     const previousOrder = [...allRows];
-    if (filterHotels.size > 0) {
-      allRows.sort((a, b) => {
-        const aKey = sortKeys.get(a), bKey = sortKeys.get(b);
-        return aKey.own - bKey.own || aKey.rank - bKey.rank || aKey.si - bKey.si;
-      });
-    } else {
-      // Restore original order by si index
-      allRows.sort((a, b) => {
-        const aKey = sortKeys.get(a), bKey = sortKeys.get(b);
-        return aKey.own - bKey.own || aKey.si - bKey.si;
-      });
-    }
+    allRows.sort((a, b) => {
+      const aKey = sortKeys.get(a), bKey = sortKeys.get(b);
+      return aKey.own - bKey.own || aKey.rank - bKey.rank ||
+        aKey.name.localeCompare(bKey.name, 'cs', { sensitivity: 'base' }) || aKey.si - bKey.si;
+    });
     if (allRows.some((tr, idx) => tr !== previousOrder[idx])) {
       const fragment = document.createDocumentFragment();
       allRows.forEach(tr => fragment.appendChild(tr));
