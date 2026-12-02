@@ -109,6 +109,13 @@ function createBbService({getPool,getUserEffectivePerms,bonusService}) {
   }
   function includeActiveBb(data,all,month,year) {
     data.staffIds=[...new Set([...(data.staffIds||[]).map(Number),...all.filter(s=>isBb(s)&&active(s,month,year)).map(s=>s.userId)])];
+    data.staffIds=data.staffIds.filter(uid=>all.some(s=>s.userId===uid&&active(s,month,year)));
+    data.cells=Object.fromEntries(Object.entries(data.cells||{}).filter(([key])=>{
+      const [uid,day]=key.split('-').map(Number);
+      if(!data.staffIds.includes(uid))return false;
+      const person=all.find(s=>s.userId===uid);
+      return day!==32||active(person,1,year+1);
+    }));
     return data;
   }
   async function lock(db,month,year) {
@@ -129,7 +136,11 @@ function createBbService({getPool,getUserEffectivePerms,bonusService}) {
     const canonical=rows.map(r=>({date:r.date,userId:Number(r.user_id),version:String(r.version),source:'bb'}));
     const raw=await rawVr(db,month,year,false,spill);
     const native=raw.flatMap(r=>vrAssignments(r.data,false)).filter(s=>s.date>=date(year,month,1)&&s.date<=end);
-    const values=[...canonical,...native];
+    const allPeople=await people(db);
+    const values=[...canonical,...native].filter(s=>{
+      const person=allPeople.find(p=>p.userId===s.userId);
+      return person&&active(person,Number(s.date.slice(5,7)),Number(s.date.slice(0,4)));
+    });
     if(strict)return uniqueAssignments(values);
     const distinct=new Map();for(const shift of values){const key=shift.date+':'+shift.userId;const old=distinct.get(key);if(!old||Number(shift.version)>Number(old.version))distinct.set(key,shift);}return [...distinct.values()];
   }
@@ -150,7 +161,7 @@ function createBbService({getPool,getUserEffectivePerms,bonusService}) {
     setSchedule(data,cells);
     const {rows}=await db.query('SELECT published FROM bb_months WHERE year=$1 AND month=$2',[data.year,data.month]);
     const pub=rows[0]?.published?json(rows[0].published):null;
-    data.bbDisplayRows=(pub?.staffIds||[]).map(uid=>allPeople.find(p=>p.userId===Number(uid))).filter(p=>p&&isBb(p)).map(p=>({...p,adjustments:copy(pub.adjustments?.[p.userId]||[]),cells:{...Object.fromEntries(Object.entries(pub.cells||{}).filter(([key,value])=>key.startsWith(p.userId+'-')&&['x','z'].includes(value)).map(([key,value])=>[calendar.cellDate(data.year,data.month,Number(key.split('-')[1])),value])),...Object.fromEntries(linked.filter(s=>s.userId===p.userId).map(s=>[s.date,'W']))}}));
+    data.bbDisplayRows=(pub?.staffIds||[]).map(uid=>allPeople.find(p=>p.userId===Number(uid))).filter(p=>p&&isBb(p)&&active(p,Number(data.month),Number(data.year))).map(p=>({...p,adjustments:copy(pub.adjustments?.[p.userId]||[]),cells:{...Object.fromEntries(Object.entries(pub.cells||{}).filter(([key,value])=>key.startsWith(p.userId+'-')&&['x','z'].includes(value)).map(([key,value])=>[calendar.cellDate(data.year,data.month,Number(key.split('-')[1])),value])),...Object.fromEntries(linked.filter(s=>s.userId===p.userId).map(s=>[s.date,'W']))}}));
     return data;
   }
   async function putAssignment(db,shift,user) {
@@ -223,7 +234,7 @@ function createBbService({getPool,getUserEffectivePerms,bonusService}) {
     app.get('/bb',async(req,res,next)=>{try{if(!req.session?.user)return res.redirect('/');const p=await permissions(req.session.user);if(!p.enabled||(!p.requests_view&&!p.schedule_view))return res.status(403).send('Nemáte přístup k BB.');if(!req.query.view)return res.redirect('/raspis-test?tab='+(p.schedule_view?'bb-schedule':'bb-requests'));res.sendFile(path.join(__dirname,'views','bb.html'));}catch(e){next(e);}});
     endpoint('get','/api/bb/current',async(req,p)=>{if(!p.requests_view)fail('Nemáte oprávnění.',403);const {rows}=await getPool().query("SELECT year,month FROM bb_months WHERE requirements ? 'staffIds' AND COALESCE(requirements->>'published','false') <> 'true' ORDER BY year DESC,month DESC LIMIT 1");if(rows[0])return {period:{month:Number(rows[0].month),year:Number(rows[0].year)}};const {rows:published}=await getPool().query('SELECT year,month FROM bb_months WHERE published IS NOT NULL ORDER BY year DESC,month DESC LIMIT 1');const last=published[0];return {period:null,suggestedPeriod:last?{month:Number(last.month)===12?1:Number(last.month)+1,year:Number(last.year)+(Number(last.month)===12?1:0)}:null};});
     endpoint('get','/api/bb/month',async(req,p)=>{const {month,year}=period(req.query.month,req.query.year);if(!p.requests_view&&!p.schedule_view)fail('Nemáte oprávnění.',403);const db=getPool(),entry=await readMonth(db,month,year),all=await people(db),shifts=await assignments(db,month,year,true,false);const activeBb=all.filter(s=>isBb(s)&&active(s,month,year));const reqData=hasRequirements(entry)?includeActiveBb(copy(json(entry.requirements)),all,month,year):null,pub=entry?.published?copy(json(entry.published)):((shifts.length||activeBb.length)?{staffIds:[],cells:{}}:null);
-      if(pub)pub.staffIds=[...new Set([...(pub.staffIds||[]),...activeBb.map(s=>s.userId),...shifts.map(s=>s.userId)])];
+      if(pub){pub.staffIds=[...new Set([...(pub.staffIds||[]),...activeBb.map(s=>s.userId),...shifts.map(s=>s.userId)])];includeActiveBb(pub,all,month,year);}
       const viewAll=p.requests_edit_all||p.requests_open||p.publish||p.schedule_edit;
       if(pub&&entry?.published&&!pub.notes)pub.notes=copy(json(entry.requirements).notes||{});
       if(!viewAll&&reqData)reqData.notes=Object.fromEntries(Object.entries(reqData.notes||{}).filter(([uid])=>Number(uid)===Number(req.session.user.id)));
@@ -259,7 +270,7 @@ function createBbService({getPool,getUserEffectivePerms,bonusService}) {
       if(!editing&&!hasRequirements(entry))fail('Nejdříve vytvořte požadavky BB.',404);
       if(!entry){if(Number(req.body.revision)!==0)fail('Data se mezitím změnila. Obnovte stránku.');await db.query('INSERT INTO bb_months(year,month,requirements) VALUES($1,$2,$3)',[year,month,'{}']);entry=await readMonth(db,month,year);}
       if(editing?Number(req.body.revision)!==entry.published_revision:Number(req.body.revision)!==entry.revision)fail('Data se mezitím změnila. Obnovte stránku.');if(!editing&&Number(req.body.publishedRevision)!==entry.published_revision)fail('Publikované směny BB mezitím někdo změnil. Obnovte stránku.');if(!editing&&entry.status==='open')fail('Nejdříve ukončete editaci požadavků BB.');
-      const data=editing?copy(req.body.data||{}):copy(json(entry.requirements));const all=await people(db);if(!editing)includeActiveBb(data,all,month,year);const existing=currentShifts;const desired=[];const roster=new Set((data.staffIds||[]).map(Number));
+      const data=editing?copy(req.body.data||{}):copy(json(entry.requirements));const all=await people(db);includeActiveBb(data,all,month,year);const existing=currentShifts;const desired=[];const roster=new Set((data.staffIds||[]).map(Number));
       for(const uid of roster){const person=all.find(s=>s.userId===uid);if(!person||(!isBb(person)&&!isReceptionist(person)))fail('Neplatný pracovník BB.',400);const oldIds=json(entry.published).staffIds||[];if(editing&&!oldIds.map(Number).includes(uid)&&!existing.some(s=>s.userId===uid)&&!(isBb(person)&&active(person,month,year))&&!p.add_staff)fail('Nemáte oprávnění přidat pracovníka.',403);}
       data.cells=Object.fromEntries(Object.entries(data.cells||{}).map(([key,value])=>[key,normalizeBbCell(value)]));
       if(editing&&!manager(req.session.user)){const oldCells=json(entry.published).cells||{};for(const key of new Set([...Object.keys(oldCells),...Object.keys(data.cells||{})]))if((oldCells[key]==='z'||data.cells?.[key]==='z')&&oldCells[key]!==data.cells?.[key])fail('Dovolenou z může zadat nebo změnit pouze admin nebo VR.',403);}

@@ -449,6 +449,9 @@ async function hasButtonPerm(user, appKey, btnKey, defaultValue = true) {
   if (!user) return false;
   if (user.role === 'admin') return true;
   const { groupPerms, userOv } = await getUserEffectivePerms(user);
+  if (user.role === 'vedoucí' && appKey === 'admin' && ['users_add','users_edit','user_permissions'].includes(btnKey)) {
+    return userOv.admin?.buttons?.[btnKey] !== false;
+  }
   return getEffectiveBtnPermDefault(groupPerms, userOv, appKey, btnKey, defaultValue);
 }
 
@@ -534,6 +537,7 @@ async function hasAppAccess(user, appKey) {
   if (!user) return false;
   if (user.role === 'admin') return true;
   const { groupPerms, userOv } = await getUserEffectivePerms(user);
+  if (user.role === 'vedoucí' && appKey === 'admin') return userOv.admin?.visible !== false;
   const gp = groupPerms[appKey] || {};
   const uo = userOv[appKey] || {};
   const enabled = (uo.enabled != null) ? uo.enabled : (gp.enabled != null ? gp.enabled : true);
@@ -847,11 +851,14 @@ const protectedUserGroups = new Set(['admin', 'vedoucí']);
 const protectedUserGroupMessage = 'Účty ve skupinách Admin a VR může spravovat pouze Admin.';
 
 function canManageUserGroup(actor, role) {
-  return actor.role === 'admin' || !protectedUserGroups.has(role);
+  return actor.role === 'admin' || (actor.role === 'vedoucí'
+    ? !role || ['recepční','pb6','bagazista'].includes(role)
+    : !protectedUserGroups.has(role));
 }
 
 app.post('/api/users', requireLogin, requirePermDefault('admin', 'users_add', false), async (req, res) => {
   const { name, username, password, role, phone } = req.body;
+  if (role === 'hotely') return res.status(400).json({ok:false,msg:'Skupina Hotely se již nepoužívá.'});
   if (!canManageUserGroup(req.session.user, role)) {
     return res.status(403).json({ ok: false, msg: protectedUserGroupMessage });
   }
@@ -1227,6 +1234,7 @@ app.get('/api/my-permissions', requireLogin, async (req, res) => {
         trainingTab: isManager
       } },
       dovolene: { enabled: true, visible: true, buttons: {
+        notifyRequests: isAdm,
         viewAll: isManager,
         manage: isManager,
         manageBalances: isManager,
@@ -1275,6 +1283,11 @@ app.get('/api/my-permissions', requireLogin, async (req, res) => {
       if (isAdm && appKey === 'priplatky') buttons.viewAll = true;
       if (appKey === 'priplatky') buttons.internalNote = await canUsePriplatkyInternalNote(user);
       result[appKey] = { enabled, visible, buttons };
+      if (appKey === 'admin' && user.role === 'vedoucí') {
+        result.admin.enabled = uo.enabled !== false;
+        result.admin.visible = uo.visible !== false;
+        for (const key of ['users_add','users_edit','user_permissions']) result.admin.buttons[key] = uo.buttons?.[key] !== false;
+      }
     }
     const bbPermissions = await bbService.permissions(user);
     result.bb = {enabled:bbPermissions.enabled, visible:bbPermissions.visible, buttons:Object.fromEntries(Object.entries(bbPermissions).filter(([key])=>!['enabled','visible'].includes(key)))};
@@ -1933,7 +1946,7 @@ app.get('/api/user-prefs', requireLogin, async (req, res) => {
   try {
     const db = getPool();
     const { rows } = await db.query(
-      'SELECT default_raspis_key, default_public_hotel, default_views, auto_logout_minutes FROM user_preferences WHERE user_id = $1',
+      'SELECT default_raspis_key, default_public_hotel, default_views, auto_logout_minutes, show_regular_leave FROM user_preferences WHERE user_id = $1',
       [req.session.user.id]
     );
     let defaultViews = {};
@@ -1947,6 +1960,7 @@ app.get('/api/user-prefs', requireLogin, async (req, res) => {
       default_raspis_key: rows[0]?.default_raspis_key || null,
       default_public_hotel: rows[0]?.default_public_hotel || 'ALL',
       default_views: defaultViews,
+      show_regular_leave: rows[0]?.show_regular_leave !== false,
       auto_logout_minutes: autoLogoutMinutes,
       can_never_logout: canNeverLogout
     });
@@ -2020,6 +2034,18 @@ app.post('/api/user-prefs/default-public-hotel', requireLogin, async (req, res) 
   } catch (err) {
     res.json({ ok: false, msg: 'Chyba serveru.' });
   }
+});
+
+app.post('/api/user-prefs/regular-leave', requireLogin, async (req, res) => {
+  if (typeof req.body.show !== 'boolean') return res.status(400).json({ok:false});
+  try {
+    await getPool().query(
+      `INSERT INTO user_preferences (user_id, show_regular_leave, updated_at) VALUES ($1,$2,NOW())
+       ON CONFLICT (user_id) DO UPDATE SET show_regular_leave=$2, updated_at=NOW()`,
+      [req.session.user.id, req.body.show]
+    );
+    res.json({ok:true});
+  } catch (err) { res.status(500).json({ok:false,msg:'Volbu se nepodařilo uložit.'}); }
 });
 
 app.post('/api/user-prefs/default-views', requireLogin, async (req, res) => {
@@ -4662,12 +4688,13 @@ app.get('/api/vacations/summary', requireLogin, async (req, res) => {
     const count = Number(row.count || 0);
     const latestAt = row.latest_at ? new Date(row.latest_at).toISOString() : '';
     const scope = manager ? 'manager' : 'own';
-    const signature = (await buildVacationNotification(db, user)).signature;
+    const notification = await buildVacationNotification(db, user);
+    const signature = notification.signature;
     const { rows: seenRows } = await db.query(
       'SELECT signature FROM user_notification_reads WHERE user_id=$1 AND notification_type=$2',
       [user.id, 'vacations']
     );
-    const unseen = count > 0 && String(seenRows[0]?.signature || '') !== signature;
+    const unseen = notification.count > 0 && String(seenRows[0]?.signature || '') !== signature;
     res.json({ ok: true, manager, userLogin, scope, count, latestAt: latestAt || null, signature, unseen });
   } catch (err) {
     console.error('Chyba GET /api/vacations/summary:', err);
@@ -4678,6 +4705,9 @@ app.get('/api/vacations/summary', requireLogin, async (req, res) => {
 async function buildVacationNotification(db, user) {
   const manager = await canManageVacationsServer(user);
   const userLogin = String(user.username || user.login || '').trim().toUpperCase();
+  if (manager && user.role !== 'admin' && !await hasButtonPerm(user, 'dovolene', 'notifyRequests', false)) {
+    return {type:'vacations',scope:'manager',userLogin,count:0,latestAt:'',signature:'vacations:manager:disabled'};
+  }
   let rows;
   if (manager) {
     ({ rows } = await db.query(
@@ -5124,7 +5154,7 @@ async function vacationSyncApprovedRequestMovements(db, item, user) {
     contract: ''
   };
   if (!vacationHasBalanceContract(staff.contract)) return { inserted: 0, skipped: 0 };
-  const balance = await vacationEnsureBalance(db, { ...staff, login, displayName: staff.displayName || item.staff_name || login }, user);
+  const balance = await vacationEnsureBalance(db, { ...staff, login, displayName: staff.displayName || item.staff_name || login }, user, item.year);
   if (!balance) return { inserted: 0, skipped: 0 };
   const periodMap = await vacationContractPeriodsMap(db, [login]);
   const periods = periodMap.get(login) || [];
@@ -5219,10 +5249,10 @@ async function vacationValidateApprovalCapacity(db, item, user) {
     contract: ''
   };
   if (!vacationHasBalanceContract(staff.contract)) return { ok: true };
-  const balance = await vacationEnsureBalance(db, { ...staff, login, displayName: staff.displayName || item.staff_name || login }, user);
+  const balance = await vacationEnsureBalance(db, { ...staff, login, displayName: staff.displayName || item.staff_name || login }, user, item.year);
   if (!balance) return { ok: true };
 
-  const allBalances = await vacationBalanceRows(db, user);
+  const allBalances = await vacationBalanceRows(db, user, {year:item.year,month:'all'});
   const current = (allBalances.balances || []).find(row => String(row.staff_login || '').trim().toUpperCase() === login);
   const requestPrefix = item.id ? vacationRequestSourceKey(item.id, '') + '%' : null;
   let currentRequestDays = 0;
@@ -5294,25 +5324,33 @@ async function vacationValidateApprovalCapacity(db, item, user) {
   return { ok: true };
 }
 
-async function vacationEnsureBalance(db, staff, user) {
+async function vacationBalanceStorage(db, login, year) {
+  const {rows} = await db.query('SELECT base_from_year, entitlement_reference_year FROM vacation_balance_settings WHERE UPPER(staff_login) = $1', [login]);
+  const legacyYear = Number(rows[0]?.base_from_year || rows[0]?.entitlement_reference_year || 2026);
+  return legacyYear === Number(year) ? 'vacation_balance_settings' : 'vacation_year_balances';
+}
+
+async function vacationEnsureBalance(db, staff, user, balanceYear = new Date().getFullYear()) {
   const login = String(staff.login || staff.staff_login || '').trim().toUpperCase();
   if (!login) return null;
   const name = staff.displayName || staff.name || staff.staff_name || login;
   const contract = staff.contract || '';
   if (!vacationHasBalanceContract(contract)) return null;
   const dayHours = vacationDayHoursByContract(contract);
-  const year = new Date().getFullYear();
+  const year = Number(balanceYear);
+  const table = await vacationBalanceStorage(db, login, year);
+  const conflict = table === 'vacation_balance_settings' ? 'staff_login' : 'staff_login, base_from_year';
   const periods = (await vacationContractPeriodsMap(db, [login])).get(login) || [];
   const baseHours = vacationEntitlement.annual(staff, null, periods, year);
   const baseDays = dayHours ? vacationEntitlement.round(baseHours / dayHours) : 0;
   const { rows } = await db.query(
-    `INSERT INTO vacation_balance_settings
+    `INSERT INTO ${table}
      (staff_user_id, staff_login, staff_name, contract, base_days, base_hours, day_hours, updated_by, updated_at, base_from_month, base_from_year, entitlement_reference_hours, entitlement_reference_year)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),1,$9,$6,$9)
-     ON CONFLICT (staff_login) DO UPDATE SET
-       staff_user_id = COALESCE(vacation_balance_settings.staff_user_id, EXCLUDED.staff_user_id),
+     ON CONFLICT (${conflict}) DO UPDATE SET
+       staff_user_id = COALESCE(${table}.staff_user_id, EXCLUDED.staff_user_id),
        staff_name = EXCLUDED.staff_name,
-       updated_at = vacation_balance_settings.updated_at
+       updated_at = ${table}.updated_at
      RETURNING *`,
     [staff.userId || staff.staff_user_id || null, login, name, contract, baseDays, baseHours, dayHours, user?.id || null, year]
   );
@@ -5334,6 +5372,7 @@ function vacationStaffMatchesBalancePeriod(staff, filter = {}, now = new Date())
 }
 
 async function vacationBalanceRows(db, user, filter = {}) {
+  const balanceYear = Number(filter.year) || new Date().getFullYear();
   await vacationBackfillApprovedRequestMovements(db, user);
   const manager = await canManageVacationsServer(user);
   const canManageBalances = await vacationCanManageBalances(user);
@@ -5352,11 +5391,22 @@ async function vacationBalanceRows(db, user, filter = {}) {
             COALESCE(SUM(m.hours_delta), 0) AS moved_hours
        FROM vacation_balance_settings b
        LEFT JOIN (${vacationBalanceMovementSubquery()}) m ON UPPER(m.staff_login) = UPPER(b.staff_login)
-        AND (b.base_from_year IS NULL OR m.year > b.base_from_year OR (m.year = b.base_from_year AND COALESCE(m.month, 1) >= COALESCE(b.base_from_month, 1)))
+        AND m.year = $2
+        AND (m.movement_type='carryover' OR b.base_from_year IS NULL OR m.year > b.base_from_year OR (m.year = b.base_from_year AND COALESCE(m.month, 1) >= COALESCE(b.base_from_month, 1)))
       WHERE UPPER(b.staff_login) = ANY($1::text[])
+        AND COALESCE(b.base_from_year,b.entitlement_reference_year,2026) = $2
       GROUP BY b.id`,
-    [logins]
+    [logins,balanceYear]
   );
+  const {rows: yearlyRows} = await db.query(
+    `SELECT b.*, COALESCE(SUM(m.days_delta),0) AS moved_days, COALESCE(SUM(m.hours_delta),0) AS moved_hours
+       FROM vacation_year_balances b
+       LEFT JOIN (${vacationBalanceMovementSubquery()}) m ON UPPER(m.staff_login)=UPPER(b.staff_login)
+        AND m.year=$2 AND (m.movement_type='carryover' OR COALESCE(m.month,1)>=COALESCE(b.base_from_month,1))
+      WHERE UPPER(b.staff_login)=ANY($1::text[]) AND b.base_from_year=$2 GROUP BY b.id`,
+    [logins,balanceYear]
+  );
+  settingsRows.push(...yearlyRows);
   const settingsByLogin = new Map(settingsRows.map(r => [String(r.staff_login || '').trim().toUpperCase(), r]));
   const missingLogins = logins.filter(login => !settingsByLogin.has(login));
   const movementByLogin = new Map();
@@ -5367,14 +5417,16 @@ async function vacationBalanceRows(db, user, filter = {}) {
               COALESCE(SUM(hours_delta), 0) AS moved_hours
         FROM (${vacationBalanceMovementSubquery()}) movement_rows
         WHERE UPPER(staff_login) = ANY($1::text[])
+          AND year = $2
         GROUP BY UPPER(staff_login)`,
-      [missingLogins]
+      [missingLogins,balanceYear]
     );
     movementRows.forEach(r => movementByLogin.set(String(r.staff_login || '').trim().toUpperCase(), r));
   }
   const balances = filteredStaff.map(staff => {
     const login = String(staff.login || '').trim().toUpperCase();
-    const saved = settingsByLogin.get(login);
+    const candidate = settingsByLogin.get(login);
+    const saved = candidate && Number(candidate.base_from_year || candidate.entitlement_reference_year || 2026) === balanceYear ? candidate : null;
     const moved = saved || movementByLogin.get(login) || {};
     const movedDays = Number(moved.moved_days || 0);
     const movedHours = Number(moved.moved_hours || 0);
@@ -5384,6 +5436,7 @@ async function vacationBalanceRows(db, user, filter = {}) {
     const totals = vacationEntitlement.totals(staff, saved, periods, entitlementYear, displayMonth, movedHours, Number(filter.year) || new Date().getFullYear());
     return {
       id: saved?.id || null,
+      balance_year: balanceYear,
       staff_user_id: saved?.staff_user_id || staff.userId || null,
       staff_login: login,
       staff_name: saved?.staff_name || staff.displayName || staff.name || login,
@@ -5413,6 +5466,40 @@ app.get('/api/vacations/balances', requireLogin, async (req, res) => {
   }
 });
 
+app.post('/api/vacations/carryover', requireLogin, async (req, res) => {
+  if (!await vacationCanManageBalances(req.session.user)) return res.status(403).json({ok:false,msg:'Nemáte oprávnění.'});
+  const login = String(req.body.login || '').trim().toUpperCase();
+  const year = Number(req.body.year);
+  const hours = vacationEntitlement.round(Number(req.body.hours));
+  const receipt = String(req.body.receipt || '');
+  if (!login || !Number.isInteger(year) || year < 2001 || year > 2100 || !Number.isFinite(hours) || hours <= 0 ||
+      !/^[0-9a-f-]{36}$/i.test(receipt)) return res.status(400).json({ok:false,msg:'Vyplňte platný rok a počet hodin.'});
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)',[73192026]);
+    const staff = (await loadRtPortalReceptionists(client)).find(s=>String(s.login).trim().toUpperCase()===login);
+    if (!staff) throw Error('Recepční nebyl nalezen.');
+    const balance = await vacationEnsureBalance(client,staff,req.session.user,year);
+    if (!balance) throw Error('Úvazek nemá evidenci dovolené.');
+    const source = `carryover:${req.session.user.id}:${receipt}`;
+    const old = (await client.query('SELECT staff_login,year,hours_delta FROM vacation_movements WHERE source_key=$1',[source])).rows[0];
+    if (old && (old.staff_login!==login || Number(old.year)!==year || Number(old.hours_delta)!==hours)) throw Error('Tento převod byl již uložen s jinými údaji.');
+    const periods = (await vacationContractPeriodsMap(client,[login])).get(login)||[];
+    const dayHours = vacationEffectiveDayHoursForMonth(staff,balance,periods,year,1);
+    await client.query(
+      `INSERT INTO vacation_movements (staff_user_id,staff_login,staff_name,year,month,movement_type,source_key,source_label,days_delta,hours_delta,note,created_by,created_name)
+       VALUES ($1,$2,$3,$4,1,'carryover',$5,$6,$7,$8,$6,$9,$10) ON CONFLICT (source_key) DO NOTHING`,
+      [staff.userId||null,login,staff.name||login,year,source,`Převod dovolené z roku ${year-1}`,dayHours?hours/dayHours:0,hours,req.session.user.id,req.session.user.name]
+    );
+    await client.query('COMMIT');
+    res.json({ok:true});
+  } catch (err) {
+    await client.query('ROLLBACK').catch(()=>{});
+    res.status(400).json({ok:false,msg:err.message});
+  } finally { client.release(); }
+});
+
 app.post('/api/vacations/balances/base-from', requireLogin, async (req, res) => {
   const db = getPool();
   const client = await db.connect();
@@ -5430,7 +5517,9 @@ app.post('/api/vacations/balances/base-from', requireLogin, async (req, res) => 
       const login = String(staff.login || '').trim().toUpperCase();
       if (!login) continue;
       if (staff.userId) await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [staff.userId]);
-      const previous = (await client.query('SELECT * FROM vacation_balance_settings WHERE UPPER(staff_login) = $1 FOR UPDATE', [login])).rows[0];
+      const table = await vacationBalanceStorage(client, login, baseFromYear);
+      const conflict = table === 'vacation_balance_settings' ? 'staff_login' : 'staff_login, base_from_year';
+      const previous = (await client.query(`SELECT * FROM ${table} WHERE UPPER(staff_login) = $1 AND COALESCE(base_from_year,entitlement_reference_year,2026)=$2 FOR UPDATE`, [login,baseFromYear])).rows[0];
       const periods = (await vacationContractPeriodsMap(client, [login])).get(login) || [];
       const referenceHours = vacationEntitlement.annual(staff, null, periods, baseFromYear);
       const oldYear = Number(previous?.entitlement_reference_year || previous?.base_from_year || baseFromYear);
@@ -5438,11 +5527,11 @@ app.post('/api/vacations/balances/base-from', requireLogin, async (req, res) => 
       const dayHours = vacationEffectiveDayHoursForMonth(staff, previous, periods, baseFromYear, baseFromMonth);
       const baseDays = dayHours ? vacationEntitlement.round(baseHours / dayHours) : 0;
       await client.query(
-        `INSERT INTO vacation_balance_settings
+        `INSERT INTO ${table}
          (staff_user_id, staff_login, staff_name, contract, base_days, base_hours, day_hours, base_from_month, base_from_year, updated_by, updated_at, entitlement_reference_hours, entitlement_reference_year)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW(),$11,$9)
-         ON CONFLICT (staff_login) DO UPDATE SET
-           staff_user_id = COALESCE(vacation_balance_settings.staff_user_id, EXCLUDED.staff_user_id),
+         ON CONFLICT (${conflict}) DO UPDATE SET
+           staff_user_id = COALESCE(${table}.staff_user_id, EXCLUDED.staff_user_id),
            staff_name = EXCLUDED.staff_name,
            contract = EXCLUDED.contract,
            base_days = EXCLUDED.base_days,
@@ -5505,12 +5594,14 @@ app.post('/api/vacations/balances/:login', requireLogin, async (req, res) => {
     const currentPeriods = (await vacationContractPeriodsMap(client, [login])).get(login) || [];
     if (req.body.expected_contract_periods == null || JSON.stringify(vacationNormalizeContractPeriods(currentPeriods)) !== JSON.stringify(vacationNormalizeContractPeriods(req.body.expected_contract_periods))) throw Error('Historie úvazků se změnila. Otevřete zůstatek znovu.');
     const referenceYear = fromYear || new Date().getFullYear();
+    const table = await vacationBalanceStorage(client, login, referenceYear);
+    const conflict = table === 'vacation_balance_settings' ? 'staff_login' : 'staff_login, base_from_year';
     const referenceHours = vacationEntitlement.annual(staff, null, periods, referenceYear);
     await client.query(
-      `INSERT INTO vacation_balance_settings
+      `INSERT INTO ${table}
        (staff_user_id, staff_login, staff_name, contract, base_days, base_hours, day_hours, base_from_month, base_from_year, note, updated_by, updated_at, entitlement_reference_hours, entitlement_reference_year)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW(),$12,$13)
-       ON CONFLICT (staff_login) DO UPDATE SET
+       ON CONFLICT (${conflict}) DO UPDATE SET
          staff_user_id = EXCLUDED.staff_user_id,
          staff_name = EXCLUDED.staff_name,
          entitlement_reference_hours = EXCLUDED.entitlement_reference_hours,
@@ -5583,7 +5674,7 @@ app.post('/api/vacations/movements', requireLogin, async (req, res) => {
     const year = parseInt(req.body?.year, 10);
     if (!login || !(year >= 2000 && year <= 2100)) return res.status(400).json({ ok: false, msg: 'Chybi recepcni nebo rok.' });
     const staff = (await loadRtPortalReceptionists(getPool())).find(s => String(s.login || '').trim().toUpperCase() === login) || {};
-    await vacationEnsureBalance(getPool(), { ...staff, login, displayName: staff.displayName || req.body?.staff_name || login }, req.session.user);
+    await vacationEnsureBalance(getPool(), { ...staff, login, displayName: staff.displayName || req.body?.staff_name || login }, req.session.user, year);
     await getPool().query(
       `INSERT INTO vacation_movements
        (staff_user_id, staff_login, staff_name, year, month, day, movement_type, source_label, days_delta, hours_delta, note, created_by, created_name)
@@ -5683,7 +5774,7 @@ async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data
   let inserted = 0;
   let kept = 0;
   const conflicts = [];
-  const allBalances = await vacationBalanceRows(db, user);
+  const allBalances = await vacationBalanceRows(db, user, {year:syncYear,month:'all'});
   const availableByLogin = new Map((allBalances.balances || []).map(row => [
     String(row.staff_login || '').trim().toUpperCase(),
     {
@@ -5695,7 +5786,7 @@ async function vacationSyncScheduleZMovements(db, scheduleKey, month, year, data
     if (existing.has(sourceKey)) { kept++; continue; }
     const s = info.staff || {};
     if (!vacationHasBalanceContract(s.contract)) { kept++; continue; }
-    const balance = await vacationEnsureBalance(db, s, user);
+    const balance = await vacationEnsureBalance(db, s, user, syncYear);
     if (!balance) { kept++; continue; }
     const dayHours = vacationEffectiveDayHoursForMonth(s, balance, periodMap.get(info.login) || [], syncYear, syncMonth);
     const { rows: alreadyCountedRows } = await db.query(
@@ -6993,8 +7084,27 @@ async function augmentRtDataWithActiveReceptionists(data, db = getPool()) {
   const year = parseInt(data.year, 10);
   if (!month || !year || !Array.isArray(data.staff) || !data.staff.length) return data;
 
-  const active = (await loadRtPortalReceptionists(db))
-    .filter(s => rtIsStaffActiveForMonth(s, month, year));
+  const portalStaff = await loadRtPortalReceptionists(db);
+  for (let si = 0; si < data.staff.length; si++) {
+    const row = data.staff[si];
+    const liveIndex = findVacationStaffIndex(portalStaff, row);
+    if (liveIndex < 0) continue;
+    const live = portalStaff[liveIndex];
+    row.activeFrom = live.activeFrom;
+    row.activeUntil = live.activeUntil;
+    row.inactive = !rtIsStaffActiveForMonth(live, month, year);
+    const inactiveSpill = month === 12 && !rtIsStaffActiveForMonth(live, 1, year + 1);
+    if (!row.inactive && !inactiveSpill) continue;
+    // Keep indexes and historical storage intact. Suppress only this month's cells.
+    const maps = [data.schedule, data.requirements, data.monthlyData?.[`${year}-${month}`]?.schedule,
+      data.monthlyData?.[`${year}-${month}`]?.requirements];
+    for (const cells of maps) {
+      for (const key of Object.keys(cells || {})) {
+        if (key.startsWith(si + '_') && (row.inactive || Number(key.split('_')[1]) >= 62)) delete cells[key];
+      }
+    }
+  }
+  const active = portalStaff.filter(s => rtIsStaffActiveForMonth(s, month, year));
   if (!active.length) return data;
   data.portalCustomData = data.portalCustomData && typeof data.portalCustomData === 'object'
     ? data.portalCustomData
@@ -7624,6 +7734,7 @@ function mergeRequirementStaffRow(currentData, incomingData, user, requestedStaf
   if (!staff[si] || sourceSi < 0 || (allowed && !allowed.has(si))) {
     return { error: 'Tento radek pozadavku nemuzete ulozit.' };
   }
+  if (staff[si].inactive) return {error:'Uživatel není pro tento měsíc aktivní.'};
 
   const merged = JSON.parse(JSON.stringify(current));
   const live = rtFindLiveRequirementStaff(merged.staff[si], user, liveStaff, merged.month, merged.year);
@@ -8328,6 +8439,7 @@ app.post('/api/rt/requirements/save', requireLogin, async (req, res) => {
       logScope = 'own-row';
     }
     projectVacations(saveData, approvedVacations);
+    saveData = await augmentRtDataWithActiveReceptionists(saveData, client);
     saveData = updateRequirementMeta(currentData, saveData, req.session.user, staffScope);
     const { rowCount } = await client.query(
       `UPDATE rt_requirements

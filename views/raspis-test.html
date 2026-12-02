@@ -3531,6 +3531,7 @@ body.hide-req-changes .sched-cell[data-req-tip]:not([data-dup-tip]):hover::after
     <button class="stb-btn" id="stb-hide-sums">Skrýt součty</button>
     <button class="stb-btn" id="stb-save-req">Zapamatuj požadavky</button>
     <button class="stb-btn" id="stb-toggle-req-diff" type="button">Zobrazit změny</button>
+    <button class="stb-btn" id="stb-regular-leave" type="button">Skrýt stálé volno</button>
     <button class="stb-btn" id="stb-toggle-public-leads" type="button">Zobrazit vedoucí</button>
     <button class="stb-btn" id="stb-toggle-public-bb" type="button">Zobrazit BB</button>
     <button class="stb-btn" id="btn-copy-xls" type="button">Kopírovat do Excelu</button>
@@ -5429,12 +5430,37 @@ async function fetchUser() {
   } catch(e) {}
 }
 
+let showRegularLeave = true;
+function updateRegularLeaveToggle() {
+  const button = document.getElementById('stb-regular-leave');
+  if (button) {
+    button.hidden = !['public','pozadavky'].includes(document.body.dataset.activeTab);
+    button.textContent = showRegularLeave ? 'Skrýt stálé volno' : 'Zobrazit stálé volno';
+  }
+  updateRequirementClasses();
+}
+document.getElementById('stb-regular-leave')?.addEventListener('click', async () => {
+  const button = document.getElementById('stb-regular-leave');
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/user-prefs/regular-leave', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({show:!showRegularLeave})
+    });
+    if (!response.ok) throw Error();
+    showRegularLeave = !showRegularLeave;
+    updateRegularLeaveToggle();
+  } catch (e) { toast('Volbu se nepodařilo uložit.', true); }
+  finally { button.disabled = false; }
+});
+
 async function loadUserPrefs() {
   try {
     const r = await fetch('/api/user-prefs', {credentials:'include'});
     if (!r.ok) return;
     const prefs = await r.json();
     publicDefaultHotel = String(prefs.default_public_hotel || 'ALL').toUpperCase();
+    showRegularLeave = prefs.show_regular_leave !== false;
+    updateRegularLeaveToggle();
   } catch(e) {}
 }
 
@@ -6247,9 +6273,9 @@ function regularToString(checks, sv, wk) {
   return parts.join(',');
 }
 
-function applyRegularAndReqClasses(td, si, ci, col, val) {
-  const isPublicView = !!td.closest('#public-rozpis-tbl');
-  const isRequirementsView = !!td.closest('#pozadavky-tbl');
+function applyRegularAndReqClasses(td, si, ci, col, val, tableId = td.closest('table')?.id) {
+  const isPublicView = tableId === 'public-rozpis-tbl';
+  const isRequirementsView = tableId === 'pozadavky-tbl';
   if (isRequirementsView && isAutomaticVacationCell(si, ci)) td.title = 'Schválená dovolená – termín se mění v Dovolených';
   else if (td.title === 'Schválená dovolená – termín se mění v Dovolených') td.removeAttribute('title');
 
@@ -6270,8 +6296,9 @@ function applyRegularAndReqClasses(td, si, ci, col, val) {
   const reqChanged = !!(reqVal && curVal && reqVal !== curVal);
   const showReqDiff = !isRequirementsView && isReqDiffVisibleForActiveTab();
 
-  td.classList.toggle('cell-regular-off', !!(unavailable && !val));
-  td.classList.toggle('cell-unavailable-conflict', !!(unavailable && val));
+  const hideRegularLeave = !showRegularLeave && ['public-rozpis-tbl','pozadavky-tbl'].includes(tableId);
+  td.classList.toggle('cell-regular-off', !!(unavailable && !val && !hideRegularLeave));
+  td.classList.toggle('cell-unavailable-conflict', !!(unavailable && val && !hideRegularLeave));
   td.classList.toggle('cell-req-missing', reqMissing && showReqDiff);
   td.classList.toggle('cell-req-added', reqAdded && showReqDiff);
   td.classList.toggle('cell-req-changed', reqChanged && showReqDiff);
@@ -6296,7 +6323,7 @@ function updateRequirementClasses() {
       const si = +td.dataset.si, ci = +td.dataset.ci;
       const col = calCols[ci];
       const val = state.schedule[`${si}_${ci}`] || '';
-      applyRegularAndReqClasses(td, si, ci, col, val);
+      applyRegularAndReqClasses(td, si, ci, col, val, tblId);
     });
   });
   clearRequirementsUnavailableClasses();
@@ -6812,7 +6839,7 @@ function renderScheduleTable(tableId, editable) {
       if (!isPublicView && _dupeKeys.has(`${si}_${ci}`)) td.classList.add('cell-duplicate');
       if (!isPublicView && _pManyKeys.has(`${si}_${ci}`)) td.classList.add('cell-p-many');
       const val = state.schedule[`${si}_${ci}`] || '';
-      applyRegularAndReqClasses(td, si, ci, col, val);
+      applyRegularAndReqClasses(td, si, ci, col, val, tableId);
 
       if (rowEditable) {
         const inp = document.createElement('input');
@@ -10386,6 +10413,30 @@ function refreshRequirementLimitsFrom(incoming) {
   }
 }
 
+function refreshRequirementActivationFrom(incoming) {
+  const liveById = new Map((incoming.staff || []).filter(s=>s.userId).map(s=>[String(s.userId),s]));
+  let changed = false;
+  for (const target of [state,reqEditSnapshot]) {
+    if (!target) continue;
+    (target.staff || []).forEach((row,si)=>{
+      const live = liveById.get(String(row.userId));
+      if (!live) return;
+      const before = JSON.stringify([row.activeFrom,row.activeUntil,!!row.inactive]);
+      row.activeFrom = live.activeFrom; row.activeUntil = live.activeUntil; row.inactive = !!live.inactive;
+      changed = changed || before !== JSON.stringify([row.activeFrom,row.activeUntil,row.inactive]);
+      const until = staffMonthValue(row.activeUntil);
+      const inactiveSpill = Number(target.month) === 12 && until && (until.year * 12 + until.month) < (Number(target.year) + 1) * 12 + 1;
+      if (!row.inactive && !inactiveSpill) return;
+      for (const cells of [target.schedule,target.requirements,target.monthlyData?.[`${target.year}-${target.month}`]?.schedule]) {
+        for (const key of Object.keys(cells || {})) {
+          if (key.startsWith(si+'_') && (row.inactive || Number(key.split('_')[1]) >= 62)) delete cells[key];
+        }
+      }
+    });
+  }
+  return changed;
+}
+
 async function refreshAutomaticRequirementVacations() {
   if (reqVacationRefreshPending || reqVacationSavePending || reqPreviewMode || !currentReqKey || activeScheduleSource !== 'requirements') return;
   const key = currentReqKey;
@@ -10399,6 +10450,12 @@ async function refreshAutomaticRequirementVacations() {
     const incoming = result.entry.data;
     if (Number(incoming.month) !== Number(state.month) || Number(incoming.year) !== Number(state.year)) return;
     refreshRequirementLimitsFrom(incoming);
+    if (refreshRequirementActivationFrom(incoming)) {
+      applyRowFilters();
+      renderCells('pozadavky-tbl', reqEditMode);
+      updateCoverageRows();
+      updateDuplicateClasses();
+    }
     if (JSON.stringify(state.automaticVacations || []) === JSON.stringify(incoming.automaticVacations || [])) return;
     const helper = window.AveRequirementVacations;
     const changed = new Set();
@@ -11723,6 +11780,7 @@ function applyRowFilters() {
       }
       if (isPublicTbl && filterHotels.size > 0 && publicShowLeadRowsWithFilter && isSystemLeadStaff(s)) hide = false;
       if ((isPublicTbl || isReqTbl) && isCurrentUserStaff(s)) hide = false;
+      if (!isStaffActiveInCurrentMonth(s)) hide = true;
       tr.classList.toggle('row-filtered', hide);
     });
     // Coverage rows: toggle class on table — CSS handles display:none on covTbody
@@ -12847,6 +12905,7 @@ function isReqDiffVisibleForActiveTab() {
 }
 
 function updateReqDiffToggle() {
+  updateRegularLeaveToggle();
   const visible = isReqDiffVisibleForActiveTab();
   document.body.classList.toggle('hide-req-changes', !visible);
   updateRequirementClasses();

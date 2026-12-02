@@ -78,7 +78,7 @@ test('legacy changed contract displays the new day length but never guesses its 
 });
 test('automatic balance creation prorates November starters and never overwrites an existing zero or manual balance',async()=>{
   const statements=[];const db={async query(sql,args){statements.push({sql,args});assert(sql.startsWith('INSERT INTO vacation_balance_settings'));assert(!sql.includes('base_hours ='));assert(!sql.includes('base_days ='));assert(!sql.includes('day_hours ='));return {rows:[{base_hours:args[5]}]};}};
-  const ctx={vacationEntitlement:entitlement,vacationContractPeriodsMap:async()=>new Map(),Date:class extends Date{constructor(...args){super(...(args.length?args:['2026-11-03T12:00:00Z']));}}};vm.createContext(ctx);
+  const ctx={vacationEntitlement:entitlement,vacationBalanceStorage:async()=> 'vacation_balance_settings',vacationContractPeriodsMap:async()=>new Map(),Date:class extends Date{constructor(...args){super(...(args.length?args:['2026-11-03T12:00:00Z']));}}};vm.createContext(ctx);
   vm.runInContext(source.slice(source.indexOf('function vacationContractKey('),source.indexOf('function vacationMonthIndex(')),ctx);
   vm.runInContext(source.slice(source.indexOf('async function vacationEnsureBalance('),source.indexOf('function vacationStaffMatchesBalancePeriod(')),ctx);
   for(const [contract,hours] of [['HPP',25],['ZPP',16],['DPČ',13.33]])assert.equal((await ctx.vacationEnsureBalance(db,{login:'NEW',contract,activeFrom:'2026-11'},{id:99})).base_hours,hours);

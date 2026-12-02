@@ -167,6 +167,7 @@ async function init() {
   await db.query(`UPDATE user_preferences SET auto_logout_minutes = 30 WHERE auto_logout_set = FALSE`);
   await db.query(`UPDATE user_preferences SET auto_logout_minutes = 30 WHERE auto_logout_minutes IS NULL OR auto_logout_minutes NOT IN (0, 30, 60, 360)`);
   await db.query(`ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS default_views TEXT DEFAULT NULL`);
+  await db.query('ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS show_regular_leave BOOLEAN NOT NULL DEFAULT TRUE');
   await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ DEFAULT NULL`);
 
   // ── Blacklist ─────────────────────────────────────────────────────────────
@@ -302,20 +303,6 @@ async function init() {
     dovolene: { enabled: true, visible: true, buttons: { viewAll: true, manage: true, manageBalances: true, manualCreate: false, delete: true, bulkDelete: false, syncNote: false } },
     admin: { enabled: false, visible: false, buttons: { users_add: false, users_edit: false, users_delete: false, user_permissions: false, groups_manage: false, logs_view: false, logs_delete: false, maintenance: false, never_logout: false } }
   });
-  const hotelPerms = JSON.stringify({
-    raspis: { enabled: true, visible: true, buttons: {
-      tab_nastaveni: false, tab_tvorba: false, tab_rozpis_vr: false, tab_rozpis: false, tab_denni: true, tab_pozadavky: false,
-      filters: false, show_qualified: false, mark: false, undo_redo: false, colors: false,
-      fonds: false, paste_excel: false, import: false, unmatched: false, publish: false,
-      delete: false, trash: false, edit: false, archive: false, log: false, export: false,
-      req_create: false, req_edit: false, req_toggle_reception: false, req_send_tvorba: false, req_load_vacations: false, req_delete: false, req_archive: false, req_view_sent: false,
-      hotel_manager: false, settings_monthly: false, settings_add_staff: false, settings_clear_overrides: false
-    } },
-    priplatky: { enabled: false, visible: false, buttons: { viewAll: false, add: false, edit: false, delete: false, export: false, template: false, settings: false, manageReceptionists: false, manageTexts: false, internalNote: false, trainingTab: false } },
-    blacklist: { enabled: false, visible: false, buttons: { view: false, add: false, remove: false, edit: false, export_pdf: false, export_email: false, edit_intro: false, history: false, history_delete: false } },
-    dovolene: { enabled: false, visible: false, buttons: { viewAll: false, manage: false, manageBalances: false, manualCreate: false, delete: false, bulkDelete: false, syncNote: false } },
-    admin: { enabled: false, visible: false, buttons: { users_add: false, users_edit: false, users_delete: false, user_permissions: false, groups_manage: false, logs_view: false, logs_delete: false, maintenance: false, never_logout: false } }
-  });
   const recepPerms  = JSON.stringify({
     raspis: { enabled: true, visible: true, buttons: {
       tab_nastaveni: false, tab_tvorba: false, tab_rozpis_vr: false, tab_rozpis: true, tab_denni: true, tab_pozadavky: true,
@@ -344,7 +331,7 @@ async function init() {
     dovolene: { enabled: true, visible: false, buttons: { viewAll: false, manage: false, manageBalances: false, manualCreate: false, delete: false, bulkDelete: false, syncNote: false } },
     admin: { enabled: false, visible: false, buttons: { users_add: false, users_edit: false, users_delete: false, user_permissions: false, groups_manage: false, logs_view: false, logs_delete: false, maintenance: false, never_logout: false } }
   });
-  await db.query(`INSERT INTO permission_groups (name, display_name, perms, sublist) VALUES ('admin','Admin',$1,'VR'),('vedoucí','VR',$2,'VR'),('recepční','Recepční',$3,'Recepční'),('pb6','PB6',$5,'PB6'),('hotely','Hotely',$4,'Hotely') ON CONFLICT (name) DO NOTHING`, [adminPerms, vedPerms, recepPerms, hotelPerms, pb6Perms]);
+  await db.query(`INSERT INTO permission_groups (name, display_name, perms, sublist) VALUES ('admin','Admin',$1,'VR'),('vedoucí','VR',$2,'VR'),('recepční','Recepční',$3,'Recepční'),('pb6','PB6',$4,'PB6') ON CONFLICT (name) DO NOTHING`, [adminPerms, vedPerms, recepPerms, pb6Perms]);
   await db.query(`UPDATE users SET role='hotely' WHERE role='widget'`);
   await db.query(`DELETE FROM permission_groups WHERE name='widget' AND NOT EXISTS (SELECT 1 FROM users WHERE role='widget')`);
   async function mergeGroupPermDefaults(groupName, defaults) {
@@ -380,13 +367,12 @@ async function init() {
   await mergeGroupPermDefaults('admin', JSON.parse(adminPerms));
   await mergeGroupPermDefaults('vedoucí', JSON.parse(vedPerms));
   await mergeGroupPermDefaults('recepční', JSON.parse(recepPerms));
-  await mergeGroupPermDefaults('hotely', JSON.parse(hotelPerms));
   await mergeGroupPermDefaults('pb6', JSON.parse(pb6Perms));
   await db.query(`UPDATE permission_groups SET display_name='PB6', sublist='PB6' WHERE name='pb6'`);
   // Nastav sublists pro existující skupiny (pokud ještě mají DEFAULT hodnotu nebo NULL)
   await db.query(`UPDATE permission_groups SET sublist='VR'        WHERE name IN ('admin','vedoucí') AND (sublist IS NULL OR sublist='VR')`);
   await db.query(`UPDATE permission_groups SET sublist='PB6'       WHERE name='pb6'      AND (sublist IS NULL OR sublist='VR')`);
-  await db.query(`UPDATE permission_groups SET display_name='Hotely', sublist='Hotely' WHERE name='hotely'`);
+  await db.query(`DELETE FROM permission_groups WHERE name='hotely' AND NOT EXISTS (SELECT 1 FROM users WHERE role='hotely')`);
   await db.query(`UPDATE permission_groups SET sublist='Recepční'  WHERE name='recepční' AND (sublist IS NULL OR sublist='VR')`);
 
   // ── Zprávy pro uživatele ──────────────────────────────────────────────────
@@ -761,6 +747,13 @@ async function init() {
   await db.query(`ALTER TABLE vacation_balance_settings ADD COLUMN IF NOT EXISTS base_from_year INTEGER`);
   await db.query(`ALTER TABLE vacation_balance_settings ADD COLUMN IF NOT EXISTS entitlement_reference_hours NUMERIC(10,2)`);
   await db.query(`ALTER TABLE vacation_balance_settings ADD COLUMN IF NOT EXISTS entitlement_reference_year INTEGER`);
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS vacation_year_balances (
+      LIKE vacation_balance_settings INCLUDING DEFAULTS INCLUDING CONSTRAINTS,
+      PRIMARY KEY (id),
+      UNIQUE (staff_login, base_from_year)
+    )
+  `);
   await db.query(`
     CREATE TABLE IF NOT EXISTS vacation_contract_periods (
       id            BIGSERIAL PRIMARY KEY,

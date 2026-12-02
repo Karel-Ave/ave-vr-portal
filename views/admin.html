@@ -292,7 +292,6 @@
       <button class="sublist-btn" onclick="selectSublist('PB6')">PB6</button>
       <button class="sublist-btn" onclick="selectSublist('Recepční')">Recepční</button>
       <button class="sublist-btn" onclick="selectSublist('Bagážisté')">Bagážisté</button>
-      <button class="sublist-btn" onclick="selectSublist('Hotely')">Hotely</button>
       <button class="sublist-btn" onclick="selectSublist('Speciální')">Speciální</button>
       <button class="sublist-btn" onclick="selectSublist('Neaktivní')">Neaktivní</button>
     </div>
@@ -490,7 +489,6 @@
         <option value="PB6">PB6</option>
         <option value="Bagážisté">Bagážisté</option>
         <option value="Recepční">Recepční</option>
-        <option value="Hotely">Hotely</option>
         <option value="Speciální">Speciální</option>
       </select>
     </div>
@@ -574,6 +572,7 @@
       trainingTab: { label: 'Vid\u011bt z\u00e1lo\u017eku \u0160kolen\u00ed', default: false }
     } },
     dovolene: { label: 'Dovolen\u00e9', buttons: {
+      notifyRequests: { label: 'Upozornění na nové žádosti', default: false },
       viewAll: { label: 'Vid\u011bt v\u0161echny \u017e\u00e1dosti', default: false },
       manage: { label: 'Schvalovat a upravovat \u017e\u00e1dosti', default: false },
       manageBalances: { label: 'Spravovat z\u016fstatky dovolen\u00e9', default: false },
@@ -637,7 +636,8 @@
   }
 
   let myId = null, myRole = '', currentUserId = null;
-  const canManageUserGroup = role => myRole === 'admin' || (role !== 'admin' && role !== 'vedoucí');
+  const canManageUserGroup = role => myRole === 'admin' || (myRole === 'vedoucí'
+    ? ['recepční','pb6','bagazista'].includes(role) : (role !== 'admin' && role !== 'vedoucí'));
   let currentOverridesId = null, currentOverridesRole = '';
   let overridesData = {};
   let allGroups = [];
@@ -778,7 +778,7 @@
     const sublistGroups = new Set(allGroups.filter(g => (g.name === 'bagazista' ? 'Bagážisté' : g.sublist || 'VR') === currentSublist).map(g => g.name));
     // Pokud žádné skupiny v podlistu, zobraz prázdno
     const filtered = allUsers
-      .filter(u => currentSublist === 'Neaktivní' ? isRaspisInactive(u) : sublistGroups.has(u.role) && !isRaspisInactive(u))
+      .filter(u => currentSublist === 'Neaktivní' ? isRaspisInactive(u) : (sublistGroups.has(u.role) || (currentSublist === 'Speciální' && u.role === 'hotely')) && !isRaspisInactive(u))
       .sort((a, b) =>
         (a.name || '').localeCompare(b.name || '', 'cs', { sensitivity: 'base' }) ||
         (a.username || '').localeCompare(b.username || '', 'cs', { sensitivity: 'base' })
@@ -804,7 +804,7 @@
           ${canManageUser ? `<button class="btn-action" onclick="openEditModal(${u.id})">Upravit</button>
           <button class="btn-action" onclick="openOverridesModal(${u.id},'${esc(u.name)}','${esc(u.role)}')">Oprávnění</button>` : ''}
           ${canManageUser && inactive ? `<button class="btn-action" onclick="reactivateRaspisUser(${u.id},'${esc(u.name)}')">Aktivovat</button>` : ''}
-          ${canManageUser && u.id !== myId ? `<button class="btn-action danger" onclick="deleteUser(${u.id},'${esc(u.name)}')">Smazat</button>` : ''}
+          ${canManageUser && u.id !== myId ? `<button class="btn-action danger" onclick="deleteUser(${u.id},'${esc(u.name)}')">${['recepční','pb6','bagazista'].includes(u.role) ? 'Deaktivovat' : 'Smazat'}</button>` : ''}
         </td>
       </tr>`;
     }).join('');
@@ -826,9 +826,9 @@
 
   function populateRoleSelect(sel, selected) {
     sel.innerHTML = '';
-    const groups = allGroups.length ? allGroups : [{ name: 'admin', displayName: 'Admin' }, { name: 'vedoucí', displayName: 'VR' }, { name: 'recepční', displayName: 'Recepční' }, { name: 'pb6', displayName: 'PB6' }, { name: 'hotely', displayName: 'Hotely' }];
+    const groups = allGroups.length ? allGroups : [{ name: 'admin', displayName: 'Admin' }, { name: 'vedoucí', displayName: 'VR' }, { name: 'recepční', displayName: 'Recepční' }, { name: 'pb6', displayName: 'PB6' }, { name: 'bagazista', displayName: 'Bagážisté' }];
     groups
-      .filter(g => g.name !== 'widget' && canManageUserGroup(g.name))
+      .filter(g => !['widget','hotely'].includes(g.name) && canManageUserGroup(g.name))
       .slice()
       .sort(compareGroups)
       .forEach(g => {
@@ -837,6 +837,11 @@
       if (g.name === selected) o.selected = true;
       sel.appendChild(o);
     });
+    if (selected === 'hotely') {
+      const option = document.createElement('option');
+      option.value = ''; option.textContent = 'Vyberte skupinu'; option.disabled = true; option.selected = true;
+      sel.prepend(option);
+    }
   }
 
   function openAddModal() {
@@ -913,6 +918,7 @@
     }
     const msg = document.getElementById('user-msg');
     if (!name) { setMsg(msg, 'err', 'Zadejte jméno.'); return; }
+    if (!role) { setMsg(msg, 'err', 'Vyberte skupinu.'); return; }
     try { ContractHistoryAdmin.payload(currentUserId === null); } catch(e) { setMsg(msg, 'err', e.message); return; }
     const changingOwnGroup = currentUserId === myId && role !== myRole;
     let r;
@@ -962,7 +968,7 @@
     const now = new Date();
     const def = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     const input = prompt(`Uživatel "${name}" je v Rozpisu a požadavcích. Od kterého měsíce se nemá zobrazovat? Zadejte RRRR-MM.`, def);
-    if (input === null) return false;
+    if (input === null) return true;
     const stop = parseYearMonthInput(input);
     if (!stop) { alert('Zadejte měsíc ve formátu RRRR-MM.'); return true; }
     const current = overrides || {};
@@ -974,7 +980,7 @@
     });
     const data = await r.json();
     if (!data.ok) { alert(data.msg || 'Chyba uložení.'); return true; }
-    alert(`Uživatel nebyl smazán. V Rozpisu a požadavcích se nebude zobrazovat od ${String(stop.month).padStart(2, '0')}/${stop.year}.`);
+    alert(`Uživatel byl deaktivován od ${String(stop.month).padStart(2, '0')}/${stop.year}.`);
     loadUsers();
     return true;
   }
@@ -1007,11 +1013,12 @@
   async function deleteUser(id, name) {
     try {
       const { overrides } = await fetch(`/api/admin/users/${id}/overrides`).then(r => r.json());
-      if (overrides?.raspis_staff?.active) {
+      if (overrides?.raspis_staff || ['recepční','pb6','bagazista'].includes(allUsers.find(u=>Number(u.id)===Number(id))?.role)) {
+        if (!overrides?.raspis_staff) throw Error('Nejdříve nastavte aktivitu uživatele.');
         const handled = await endRaspisUserFromMonth(id, name, overrides);
         if (handled) return;
       }
-    } catch(e) {}
+    } catch(e) { alert(e.message || 'Nastavení se nepodařilo načíst.'); return; }
     if (!confirm(`Opravdu smazat uživatele „${name}"?`)) return;
     const r = await fetch(`/api/users/${id}`, { method: 'DELETE' });
     const data = await r.json();
@@ -1261,14 +1268,14 @@
   async function loadGroups() {
     try {
       allGroups = await fetch('/api/admin/groups').then(r => r.json());
-      allGroups = allGroups.filter(g => g.name !== 'widget').sort(compareGroups);
+      allGroups = allGroups.filter(g => !['widget','hotely'].includes(g.name)).sort(compareGroups);
     } catch(e) { allGroups = []; }
     renderGroupsList();
     if (allUsers.length) renderUsersTable(); // přefiltruj uživatele s novými skupinami
   }
 
   function compareGroups(a, b) {
-    const order = ['admin', 'vedoucí', 'recepční', 'pb6', 'hotely'];
+    const order = ['admin', 'vedoucí', 'recepční', 'pb6', 'bagazista'];
     const ia = order.indexOf(a.name);
     const ib = order.indexOf(b.name);
     if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
