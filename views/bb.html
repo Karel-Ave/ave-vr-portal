@@ -61,6 +61,25 @@ $('table').addEventListener('focusin',event=>{if(event.target.matches('input[dat
 $('table').addEventListener('click',event=>{const input=event.target.closest('td[data-cell-key]')?.querySelector('input[data-cell]');if(input){input.focus();input.select();}});
 $('table').addEventListener('keydown',event=>{
  const input=event.target;if(!input.matches('input[data-cell]')||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+ if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key)){
+  event.preventDefault();event.stopPropagation();if(pageState.saving||!pageState.editing)return;
+  const rows=[...$('table').querySelectorAll('tbody tr[data-user-id]')];
+  const row=input.closest('tr'),column=input.dataset.cell.split('-')[1];
+  const editable=element=>!element.disabled&&!element.readOnly;
+  let next;
+  if(event.key==='ArrowLeft'||event.key==='ArrowRight'){
+   const cells=rows.flatMap(row=>[...row.querySelectorAll('input[data-cell]')].filter(editable));
+   next=cells[cells.indexOf(input)+(event.key==='ArrowRight'?1:-1)];
+  }else{
+   const direction=event.key==='ArrowDown'?1:-1;
+   for(let index=rows.indexOf(row)+direction;index>=0&&index<rows.length;index+=direction){
+    next=[...rows[index].querySelectorAll('input[data-cell]')].find(cell=>editable(cell)&&cell.dataset.cell.split('-')[1]===column);
+    if(next)break;
+   }
+  }
+  if(next){next.focus({preventScroll:true});next.select();next.scrollIntoView({block:'nearest',inline:'nearest'});}
+  return;
+ }
  const remove=event.key==='Delete'||event.key==='Backspace';
  if(!remove&&event.key.length!==1)return;
  event.preventDefault();event.stopPropagation();if(pageState.saving||!pageState.editing||(!remove&&!event.key.trim()))return;
