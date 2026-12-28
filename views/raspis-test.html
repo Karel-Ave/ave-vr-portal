@@ -9769,7 +9769,7 @@ function formatReqMeta(meta) {
     .join('\n');
 }
 
-function getRequirementDuplicateTip(si, ci, schedule = state.schedule) {
+function getRequirementShiftTip(si, ci, schedule = state.schedule, includeSingle = false) {
   const val = String(schedule?.[`${si}_${ci}`] || '').trim();
   if (!val || SKIP_VALS.has(val)) return '';
   const same = [];
@@ -9785,7 +9785,21 @@ function getRequirementDuplicateTip(si, ci, schedule = state.schedule) {
     const person = s?.name || `Řádek ${otherSi + 1}`;
     same.push({ person, who, when, ts: Number.isFinite(ts) ? ts : Infinity });
   });
-  if (same.length < 2) return '';
+  if (same.length < 2) {
+    if (!includeSingle || !same.length) return '';
+    const meta = state.reqMeta?.[`${si}_${ci}`];
+    // A changed shift in Tvorba must not inherit the original request's author/time.
+    if (meta?.value && String(meta.value).trim().toUpperCase() !== val.toUpperCase()) return '';
+    const col = getCalCols(state.month, state.year)[ci];
+    const date = col ? `${col.day}. ${col.nextYear ? 1 : state.month}. ${Number(state.year) + (col.nextYear ? 1 : 0)}, ${col.dn === 'n' ? 'noční' : 'denní'}` : '';
+    const item = same[0];
+    return [
+      `Požadavek: ${val}${date ? ' – ' + date : ''}`,
+      `Recepční: ${item.person}`,
+      item.who ? `Zapsal: ${item.who}` : '',
+      item.when ? `Čas zápisu: ${item.when}` : 'Čas zápisu není uložen.'
+    ].filter(Boolean).join('\n');
+  }
   same.sort((a, b) => a.ts - b.ts || a.person.localeCompare(b.person, 'cs'));
   const lines = same.map((item, idx) => {
     const details = [item.who, item.when || 'čas zápisu není uložen'].filter(Boolean).join(', ');
@@ -11260,12 +11274,13 @@ function updateDuplicateClasses() {
     const schedule = scheduleMapForTable(tblId);
     const dupeKeys = computeDuplicateCells(calCols, state.staff, schedule);
     const canShowDuplicateTip = tblId === 'tvorba-tbl' || canManageRequirements();
+    const includeSingle = tblId === 'pozadavky-tbl' || tblId === 'tvorba-tbl';
     tbl.querySelectorAll('.sched-cell[data-si][data-ci]').forEach(td => {
       const si = +td.dataset.si, ci = +td.dataset.ci;
       const key = `${si}_${ci}`;
       const isDupe = tblId !== 'public-rozpis-tbl' && dupeKeys.has(key);
       td.classList.toggle('cell-duplicate', isDupe);
-      setDuplicateTip(td, isDupe && canShowDuplicateTip ? getRequirementDuplicateTip(si, ci, schedule) : '');
+      setDuplicateTip(td, (isDupe || includeSingle) && canShowDuplicateTip ? getRequirementShiftTip(si, ci, schedule, includeSingle) : '');
     });
   });
 }
