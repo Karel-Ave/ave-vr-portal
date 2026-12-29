@@ -11,6 +11,7 @@
 <link rel="icon" type="image/png" href="/static/logo.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <script src="/static/theme.js"></script>
+<script src="/static/work-calendar.js"></script>
 <script src="/static/requirement-xy-locks.js"></script>
 <script src="/static/requirements-vacations.js"></script>
 <link rel="stylesheet" href="/static/theme.css">
@@ -3417,8 +3418,9 @@ body.hide-req-changes .sched-cell[data-req-tip]:not([data-dup-tip]):hover::after
           <input type="text" id="req-create-fond-zpp" inputmode="decimal" placeholder="např. 96">
         </div>
         <div class="field field-wide">
-          <label>Svátky v měsíci navíc</label>
+          <label>Svátky v měsíci</label>
           <input type="text" id="req-create-holidays" inputmode="text" placeholder="např. 6, 9">
+          <small>Fondy a svátky se předvyplní podle vybraného měsíce, včetně Velikonoc a 31. 12. 31. 12. se zvýrazní jako svátek, ale fond nesnižuje. Hodnoty můžete před vytvořením upravit.</small>
         </div>
         <div class="field field-wide">
           <label>Zákaz x/y pro recepční</label>
@@ -10111,6 +10113,16 @@ async function closeRequirementPreview() {
   await loadRequirementsList(null, true);
 }
 
+function fillRequirementsCalendarDefaults() {
+  const defaults = WorkCalendar.defaults(
+    Number(document.getElementById('req-create-year').value),
+    Number(document.getElementById('req-create-month').value)
+  );
+  document.getElementById('req-create-fond-hpp').value = defaults.funds.hpp.replace('.', ',');
+  document.getElementById('req-create-fond-zpp').value = defaults.funds.zpp.replace('.', ',');
+  document.getElementById('req-create-holidays').value = defaults.holidays.join(', ');
+}
+
 function openRequirementsCreateModal() {
   const next = state.month === 12
     ? { month: 1, year: state.year + 1 }
@@ -10124,9 +10136,7 @@ function openRequirementsCreateModal() {
   yearSel.innerHTML = years.map(y => `<option value="${y}">${y}</option>`).join('');
   monthSel.value = String(next.month);
   yearSel.value = String(next.year);
-  document.getElementById('req-create-fond-hpp').value = state.fondHpp || '';
-  document.getElementById('req-create-fond-zpp').value = state.fondZpp || '';
-  document.getElementById('req-create-holidays').value = '';
+  fillRequirementsCalendarDefaults();
   document.getElementById('req-create-xy-locks').value = '';
   document.getElementById('req-create-allow-duplicates').value = 'true';
   document.getElementById('overlay-req-create')?.classList.add('show');
@@ -15510,6 +15520,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (e.target.value) loadRequirement(e.target.value);
   });
   document.getElementById('btn-req-create')?.addEventListener('click', openRequirementsCreateModal);
+  document.getElementById('req-create-month')?.addEventListener('change', fillRequirementsCalendarDefaults);
+  document.getElementById('req-create-year')?.addEventListener('change', fillRequirementsCalendarDefaults);
   document.getElementById('req-create-submit')?.addEventListener('click', createRequirementsMonth);
   document.getElementById('req-create-close')?.addEventListener('click', closeRequirementsCreateModal);
   document.getElementById('req-create-cancel')?.addEventListener('click', closeRequirementsCreateModal);
