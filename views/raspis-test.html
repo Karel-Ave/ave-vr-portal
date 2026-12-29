@@ -2526,8 +2526,7 @@ body.hide-req-changes .sched-cell[data-req-tip]:not([data-dup-tip]):hover::after
   #btn-delete-schedule,
   #btn-schedule-archive,
   #btn-schedule-log,
-  #btn-req-delete,
-  #btn-req-archive {
+  #btn-req-delete {
     display: none !important;
   }
   #btn-public-print,
@@ -2784,6 +2783,8 @@ body.hide-req-changes .sched-cell[data-req-tip]:not([data-dup-tip]):hover::after
 .trash-list li:last-child { border-bottom: none; }
 .trash-list .trash-name { flex: 1; font-size: 13px; }
 .trash-list .trash-date { font-size: 11px; color: var(--text-muted); }
+#req-archive-list li { flex-wrap: wrap; }
+@media(max-width:600px) { #req-archive-list .trash-name { flex-basis: 100%; } }
 
 /* Field */
 .field { margin-bottom: 10px; }
@@ -3263,7 +3264,7 @@ body.hide-req-changes .sched-cell[data-req-tip]:not([data-dup-tip]):hover::after
     </div>
     <div id="req-actions-right">
       <button class="tb-btn" id="btn-req-delete">Smazat</button>
-      <button class="tb-btn" id="btn-req-last-sent">Odeslané požadavky</button>
+      <button class="tb-btn" id="btn-req-preview-back" style="display:none">Zpět k aktuálním</button>
       <button class="tb-btn" id="btn-req-archive">Archiv</button>
     </div>
   </div>
@@ -5688,7 +5689,6 @@ function applyRaspisPermissions() {
   setPermVisibleById('btn-req-load-vacations', 'req_load_vacations', canManageRequirements());
   setPermVisibleById('btn-req-send-tvorba', 'req_send_tvorba', canManageRequirements());
   setPermVisibleById('btn-req-delete', 'req_delete', false);
-  setPermVisibleById('btn-req-last-sent', 'req_view_sent', canManageRequirements());
   setPermVisibleById('btn-req-archive', 'req_archive', canManageRequirements());
 
   setPermVisibleById('btn-hotel-manager', 'hotel_manager', false);
@@ -6741,7 +6741,7 @@ function renderScheduleTable(tableId, editable) {
     nameTd.className = 'col-name-td';
     nameTd.dataset.si = si;
     nameTd.textContent = s.name || `(pracovník ${si+1})`;
-    if (isRequirementsView && canEditRequirementStaff(s)) {
+    if (isRequirementsView && (canEditRequirementStaff(s) || reqPreviewMode)) {
       nameTd.textContent = '';
       const wrap = document.createElement('span');
       wrap.className = 'req-name-wrap';
@@ -6755,7 +6755,7 @@ function renderScheduleTable(tableId, editable) {
       noteBtn.textContent = 'PR';
       noteBtn.disabled = !rowEditable;
       const reqNotePreview = String(noteEntry?.note || '').trim();
-      const managerNotePreview = canManageRequirements() && reqNotePreview
+      const managerNotePreview = (canManageRequirements() || reqPreviewMode) && reqNotePreview
         ? `PR:\n${reqNotePreview}`
         : '';
       noteBtn.title = rowEditable
@@ -8250,7 +8250,7 @@ function buildSaveData() {
   };
 }
 
-function applyData(data, { preferLoadedHotelSkills = false } = {}) {
+function applyData(data, { preferLoadedHotelSkills = false, historicalPreview = false } = {}) {
   if (!data) return;
   if (data.bbConflicts?.length) toast('Konflikt směn BB: ' + [...new Set(data.bbConflicts.map(c=>c.date))].join(', ') + '. Zkontrolujte Rozpis BB a Rozpis VR.', true);
   state.bbLinks = JSON.parse(JSON.stringify(data.bbLinks || []));
@@ -8316,7 +8316,7 @@ function applyData(data, { preferLoadedHotelSkills = false } = {}) {
     state.mobileKeypadConfig = normalizeMobileKeypadConfig(state.mobileKeypadConfig);
   }
   document.documentElement.style.setProperty('--mobile-keypad-btn-h', `${state.mobileKeypadConfig.buttonHeight}px`);
-  applyGlobalRtSettings();
+  if (!historicalPreview) applyGlobalRtSettings();
 
   // ── monthlyData ──
   state.monthlyData = data.monthlyData ? JSON.parse(JSON.stringify(data.monthlyData)) : {};
@@ -8372,8 +8372,10 @@ function applyData(data, { preferLoadedHotelSkills = false } = {}) {
   // ── Neuložení pracovníci z XLS ──
   updateRequirementsFundsInfo();
   state.unmatchedXls = Array.isArray(data.unmatchedXls) ? data.unmatchedXls : [];
-  reconcileLoadedStaffWithSettings({ preferLoadedHotelSkills });
-  ensureActiveReceptionistsInCurrentSchedule();
+  if (!historicalPreview) {
+    reconcileLoadedStaffWithSettings({ preferLoadedHotelSkills });
+    ensureActiveReceptionistsInCurrentSchedule();
+  }
 
   // ── UI: sel-month-year ──
   populateMonthYearSelect();
@@ -9537,7 +9539,7 @@ function isRequirementsReceptionistView() {
 }
 
 function canEditRequirementStaff(s) {
-  if (!currentReqEntry) return false;
+  if (!currentReqEntry || reqPreviewMode) return false;
   if (canManageRequirements()) return true;
   return currentReqEntry.status === 'open' && (isCurrentUserStaff(s) || staffMatchesRequirementProxy(s));
 }
@@ -9746,7 +9748,7 @@ async function deleteRequestNoteModal() {
 }
 
 function canEditCellInTable(si, tableId) {
-  if (tableId === 'pozadavky-tbl') return reqEditMode && canEditRequirementStaff(state.staff[si]);
+  if (tableId === 'pozadavky-tbl') return !reqPreviewMode && reqEditMode && canEditRequirementStaff(state.staff[si]);
   if (tableId === 'rozpis-tbl') return viewEditMode;
   if (tableId === 'tvorba-tbl') return true;
   return false;
@@ -9849,7 +9851,7 @@ function updateRequirementsStatus(entry) {
   const sendBtn = document.getElementById('btn-req-send-tvorba');
   const act = document.getElementById('tb-act-pozadavky');
   const deleteBtn = document.getElementById('btn-req-delete');
-  const lastSentBtn = document.getElementById('btn-req-last-sent');
+  const previewBackBtn = document.getElementById('btn-req-preview-back');
   const archiveBtn = document.getElementById('btn-req-archive');
   const manager = canManageRequirements();
   if (act) act.classList.toggle('req-has-entry', manager);
@@ -9858,8 +9860,8 @@ function updateRequirementsStatus(entry) {
   if (loadVacBtn) loadVacBtn.style.display = 'none';
   if (sendBtn) sendBtn.style.display = (manager && entry && !reqPreviewMode) ? '' : 'none';
   if (deleteBtn) deleteBtn.style.display = (manager && entry && !reqPreviewMode) ? '' : 'none';
-  if (lastSentBtn) lastSentBtn.style.display = rtCan('req_view_sent', manager) ? '' : 'none';
-  if (archiveBtn) archiveBtn.style.display = (manager && !reqPreviewMode) ? '' : 'none';
+  if (previewBackBtn) previewBackBtn.style.display = reqPreviewMode ? '' : 'none';
+  if (archiveBtn) archiveBtn.style.display = rtCan('req_archive', manager) ? '' : 'none';
   if (!entry) {
     if (title) title.textContent = 'Žádné požadavky';
     if (el) el.textContent = '';
@@ -9871,7 +9873,7 @@ function updateRequirementsStatus(entry) {
     updateRequirementsFundsInfo(null);
     return;
   }
-  if (title) title.textContent = reqPreviewMode ? `Odeslané požadavky: ${entry.label || entry.key || ''}` : (entry.label || entry.key || '');
+  if (title) title.textContent = reqPreviewMode ? `Archiv: ${entry.label || entry.key || ''}` : (entry.label || entry.key || '');
   if (el) {
     el.textContent = reqPreviewMode
       ? 'Pouze náhled - bez možnosti úprav.'
@@ -9932,6 +9934,9 @@ function updateRequirementsFundsInfo(entry) {
 
 async function loadRequirementsList(preferredKey = currentReqKey, shouldLoad = true) {
   const generation = scheduleLoadGeneration, tab = document.body.dataset.activeTab;
+  if (reqPreviewMode) {
+    currentReqKey = null;currentReqEntry = null;requirementsLoadedKey = null;
+  }
   reqPreviewMode = false;
   const sel = document.getElementById('req-sel');
   if (!sel) return;
@@ -10045,12 +10050,16 @@ async function loadRequirement(key) {
   }
 }
 
-async function loadLastSentRequirementPreview() {
+async function loadArchivedRequirementPreview(key) {
+  if (reqVacationSavePending) return toast('Počkejte na dokončení ukládání požadavků.', true);
   if (reqEditMode) {
-    const leave = confirm('Ukončit aktuální editaci požadavků bez uložení a zobrazit odeslané požadavky?');
+    const leave = confirm('Ukončit aktuální editaci požadavků bez uložení a zobrazit archivované požadavky?');
     if (!leave) return;
   }
+  clearTimeout(reqSaveTimer);
+  const previousSource = activeScheduleSource;
   const loadIsCurrent = beginScheduleLoad();
+  reqVacationEpoch++;
   activeScheduleSource = 'loading-requirements';
   updateRequirementsFundsInfo();
   const spinner = document.getElementById('requests-spinner');
@@ -10059,18 +10068,20 @@ async function loadLastSentRequirementPreview() {
   if (tbl) tbl.style.display = 'none';
   showRequestsEmpty(false);
   try {
-    const r = await fetch('/api/rt/requirements/last-sent', { credentials: 'include', cache: 'no-store' });
+    const r = await fetch('/api/rt/requirements/archive/' + encodeURIComponent(key), { credentials: 'include', cache: 'no-store' });
     const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error(d.msg || r.status);
+    if (!r.ok || !d.ok || !d.readOnly || !d.entry?.archived_at) throw new Error(d.msg || 'Archivovaný náhled není dostupný.');
     if (!loadIsCurrent()) return;
-    applyData(d.entry.data || {});
+    reqEditMode = false;
+    reqPreviewMode = true;
+    applyData(d.entry.data || {}, {historicalPreview:true});
+    closeRequirementsArchive();
     activeScheduleSource = 'requirements-preview';
     currentReqKey = null;
     requirementsLoadedKey = null;
     currentReqEntry = d.entry;
     reqEditMode = false;
     reqEditSnapshot = null;
-    reqPreviewMode = true;
     const sel = document.getElementById('req-sel');
     if (sel) sel.value = '';
     updateRequirementsStatus(d.entry);
@@ -10084,11 +10095,20 @@ async function loadLastSentRequirementPreview() {
     showRequestsEmpty(false);
   } catch(e) {
     if (!loadIsCurrent()) return;
-    toast(e.message || 'Odeslané požadavky se nepodařilo načíst', true);
+    activeScheduleSource = previousSource;
+    toast(e.message || 'Archivované požadavky se nepodařilo načíst', true);
     if (!currentReqEntry) showRequestsEmpty(true);
   } finally {
     if (loadIsCurrent() && spinner) spinner.style.display = 'none';
   }
+}
+
+async function closeRequirementPreview() {
+  beginScheduleLoad();reqVacationEpoch++;
+  reqPreviewMode = false;reqEditMode = false;reqEditSnapshot = null;
+  currentReqKey = null;currentReqEntry = null;requirementsLoadedKey = null;
+  activeScheduleSource = 'loading-requirements';
+  await loadRequirementsList(null, true);
 }
 
 function openRequirementsCreateModal() {
@@ -10267,10 +10287,12 @@ async function showRequirementsArchive() {
   if (!list || !empty) return;
   list.innerHTML = '';
   empty.style.display = 'none';
+  empty.textContent = 'Archiv je prázdný';
   document.getElementById('overlay-req-archive')?.classList.add('show');
   try {
     const r = await fetch('/api/rt/requirements/archive', { credentials: 'include' });
     const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.msg || r.status);
     const items = Array.isArray(d.items) ? d.items : [];
     if (!items.length) {
       empty.style.display = '';
@@ -10279,14 +10301,14 @@ async function showRequirementsArchive() {
     items.forEach(item => {
       const li = document.createElement('li');
       const archived = item.archived_at ? new Date(item.archived_at).toLocaleString('cs-CZ', { timeZone: 'Europe/Prague' }) : '';
-      li.innerHTML = `
-        <div class="trash-name">
-          <strong>${item.label || item.key}</strong>
-          <div class="trash-date">${archived ? `Archivováno: ${archived}` : ''}</div>
-        </div>
-        <button class="tb-btn" data-restore="${item.key}">Obnovit</button>
-        <button class="tb-btn" data-delete="${item.key}">Smazat trvale</button>
-      `;
+      const name = document.createElement('div');name.className = 'trash-name';
+      const label = document.createElement('strong');label.textContent = item.label || item.key;
+      const date = document.createElement('div');date.className = 'trash-date';date.textContent = archived ? 'Archivováno: ' + archived : '';
+      name.append(label,date);li.appendChild(name);
+      for (const [action,text] of [['preview','Prohlédnout'],['restore','Obnovit'],['delete','Smazat trvale']]) {
+        const button = document.createElement('button');button.type = 'button';button.className = 'tb-btn';button.dataset[action] = item.key;button.textContent = text;li.appendChild(button);
+      }
+      li.querySelector('[data-preview]')?.addEventListener('click', () => loadArchivedRequirementPreview(item.key));
       li.querySelector('[data-restore]')?.addEventListener('click', () => restoreRequirement(item.key));
       li.querySelector('[data-delete]')?.addEventListener('click', () => deleteArchivedRequirement(item.key));
       list.appendChild(li);
@@ -10509,7 +10531,7 @@ async function refreshAutomaticRequirementVacations() {
 }
 
 async function saveCurrentRequirementData(options = {}) {
-  if (!currentReqKey) return;
+  if (reqPreviewMode || !currentReqKey) return;
   clearTimeout(reqSaveTimer);
   const silent = !!options.silent;
   const confirmDuplicates = !!options.confirmDuplicates;
@@ -10578,7 +10600,7 @@ function cancelRequirementsEdit() {
 }
 
 async function toggleRequirementsEditWindow() {
-  if (!currentReqEntry) return;
+  if (reqPreviewMode || !currentReqEntry) return;
   const manager = canManageRequirements();
   if (!manager && currentReqEntry.status !== 'open') {
     toast('Zatím není možné editovat', true);
@@ -12500,7 +12522,7 @@ async function importVacationsToRequirements() {
     return;
   }
   if (reqPreviewMode) {
-    toast('V náhledu odeslaných požadavků nelze dovolené dopisovat.', true);
+    toast('V náhledu archivovaných požadavků nelze dovolené dopisovat.', true);
     return;
   }
   if (!rtCan('req_load_vacations', canManageRequirements())) {
@@ -15506,7 +15528,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Zavírání klikem na pozadí je vypnuté; použijte explicitní tlačítka.
   });
   document.getElementById('btn-req-delete')?.addEventListener('click', archiveCurrentRequirement);
-  document.getElementById('btn-req-last-sent')?.addEventListener('click', loadLastSentRequirementPreview);
+  document.getElementById('btn-req-preview-back')?.addEventListener('click', closeRequirementPreview);
   document.getElementById('btn-req-archive')?.addEventListener('click', showRequirementsArchive);
   document.getElementById('btn-req-print')?.addEventListener('click', () => printScheduleTab('pozadavky'));
   document.getElementById('req-archive-close')?.addEventListener('click', closeRequirementsArchive);

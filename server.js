@@ -1216,7 +1216,6 @@ app.get('/api/my-permissions', requireLogin, async (req, res) => {
         req_load_vacations: isManager,
         req_delete: isAdm,
         req_archive: isManager,
-        req_view_sent: isManager,
         hotel_manager: isAdm,
         settings_monthly: isManager,
         settings_add_staff: isManager,
@@ -7935,23 +7934,21 @@ app.get('/api/rt/requirements/archive', requireLogin, requirePermDefault('raspis
   }
 });
 
-app.get('/api/rt/requirements/last-sent', requireLogin, requirePermDefault('raspis', 'req_view_sent', false), async (req, res) => {
+app.get('/api/rt/requirements/archive/:key', requireLogin, requirePermDefault('raspis', 'req_archive', false), async (req, res) => {
   try {
     const db = getPool();
     const { rows } = await db.query(
-      `SELECT *
-       FROM rt_requirements
-       WHERE sent_to_tvorba_at IS NOT NULL
-       ORDER BY sent_to_tvorba_at DESC, archived_at DESC NULLS LAST, updated_at DESC
-       LIMIT 1`
+      'SELECT * FROM rt_requirements WHERE key = $1 AND archived_at IS NOT NULL',
+      [req.params.key]
     );
-    if (!rows.length) return res.status(404).json({ ok: false, msg: 'Žádné odeslané požadavky nejsou k dispozici.' });
+    if (!rows.length) return res.status(404).json({ ok: false, msg: 'Archivované požadavky nebyly nalezeny.' });
     const entry = rows[0];
     let parsed = {};
     try { parsed = typeof entry.data === 'string' ? JSON.parse(entry.data) : entry.data; } catch(e) { parsed = {}; }
-    res.json({ ok: true, entry: { ...entry, data: parsed } });
+    // Historical preview: return the saved snapshot without applying current profiles or vacations.
+    res.json({ ok: true, readOnly: true, entry: { ...entry, data: parsed } });
   } catch (err) {
-    console.error('GET /api/rt/requirements/last-sent:', err);
+    console.error('GET /api/rt/requirements/archive/:key:', err);
     res.status(500).json({ ok: false, msg: 'Chyba serveru.' });
   }
 });
