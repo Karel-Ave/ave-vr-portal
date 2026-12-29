@@ -12,6 +12,8 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <script src="/static/theme.js"></script>
 <script src="/static/work-calendar.js"></script>
+<script src="/static/schedule-period-picker.js"></script>
+<link rel="stylesheet" href="/static/schedule-period-picker.css">
 <script src="/static/requirement-xy-locks.js"></script>
 <script src="/static/requirements-vacations.js"></script>
 <link rel="stylesheet" href="/static/theme.css">
@@ -9400,6 +9402,8 @@ async function loadScheduleList() {
           : (currentKey || items[0].key));
       sel.value = preferredKey;
       if (publicSel) publicSel.value = preferredKey;
+      SchedulePeriods.sync(sel);
+      SchedulePeriods.sync(publicSel);
       showRozpisEmpty(false);
       showPublicEmpty(false);
       currentPubKey = sel.value;
@@ -9486,6 +9490,8 @@ async function loadSchedule(key) {
     const publicSel = document.getElementById('pub-sel-public');
     if (sel) sel.value = key;
     if (publicSel) publicSel.value = key;
+    SchedulePeriods.sync(sel);
+    SchedulePeriods.sync(publicSel);
     applyPublicDefaultHotel();
   } catch(e) {
     if (!loadIsCurrent()) return;
@@ -10131,8 +10137,8 @@ function openRequirementsCreateModal() {
   const yearSel = document.getElementById('req-create-year');
   if (!monthSel || !yearSel) return;
   monthSel.innerHTML = MONTH_NAMES.map((name, idx) => `<option value="${idx + 1}">${name}</option>`).join('');
-  const years = [];
-  for (let y = next.year - 1; y <= next.year + 3; y++) years.push(y);
+  next.year = Math.max(next.year, SchedulePeriods.currentYear());
+  const years = SchedulePeriods.yearChoices(next.year);
   yearSel.innerHTML = years.map(y => `<option value="${y}">${y}</option>`).join('');
   monthSel.value = String(next.month);
   yearSel.value = String(next.year);
@@ -15142,6 +15148,8 @@ window.addEventListener('message', e => {
 });
 
 document.addEventListener('DOMContentLoaded', async () => {
+  SchedulePeriods.enhance(document.getElementById('pub-sel'));
+  SchedulePeriods.enhance(document.getElementById('pub-sel-public'));
   // ── Restore active tab FIRST (synchronous, before any await) ──────────
   // Prevents flash of the default "Nastavení" panel.
   // Default on first visit: 'rozpis' (Rozpis VR).
